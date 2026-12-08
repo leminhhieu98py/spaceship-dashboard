@@ -3,7 +3,7 @@
 import { Area, Bar, CartesianGrid, Cell, ComposedChart, Line, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Chart, Metric, QueryRow } from "@/core/analytics";
 import type { Forecast } from "@/core/forecast";
-import { displayLabel, formatMetric, number, statusColors } from "./format";
+import { displayLabel, formatMetric, number, percent, statusColors } from "./format";
 
 const color = "var(--chart-green)";
 const axis = { fill: "var(--chart-axis)", fontSize: 11 };
@@ -87,4 +87,26 @@ export function DemandChart({ forecast }: { forecast: Extract<Forecast, { kind: 
     </ResponsiveContainer>
     </div>
   </>;
+}
+
+/** On-time vs late completed deliveries per delivery month, with the on-time rate on a second axis. */
+export function PerformanceChart({ rows }: { rows: QueryRow[] }) {
+  const data = rows.map(({ label, numerator, denominator, value }) => ({
+    name: displayLabel(label), onTime: numerator, late: (denominator ?? 0) - numerator, rate: value,
+  }));
+  if (!data.some(({ onTime, late }) => onTime + late > 0)) return <p className="chart-empty">No completed deliveries in this scope.</p>;
+  return <div className="chart chart--trend" role="img" aria-label="On-time and late deliveries by delivery month, with the on-time rate">
+    <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 480, height: 236 }}>
+      <ComposedChart data={data} margin={{ top: 12, right: 4, left: -10, bottom: 3 }}>
+        <CartesianGrid vertical={false} stroke="var(--chart-grid)" strokeDasharray="3 4" />
+        <XAxis dataKey="name" tick={axis} tickLine={false} axisLine={false} minTickGap={16} tickMargin={10} />
+        <YAxis yAxisId="count" tick={axis} tickLine={false} axisLine={false} width={40} />
+        <YAxis yAxisId="rate" orientation="right" domain={[0, 1]} tick={axis} tickLine={false} axisLine={false} width={40} tickFormatter={(v) => percent.format(v)} />
+        <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => name === "On-time rate" ? percent.format(Number(v)) : number.format(Number(v))} />
+        <Bar yAxisId="count" dataKey="onTime" name="On time" stackId="completed" fill="var(--chart-green)" maxBarSize={26} isAnimationActive={false} />
+        <Bar yAxisId="count" dataKey="late" name="Late" stackId="completed" fill="var(--chart-amber)" radius={[4, 4, 0, 0]} maxBarSize={26} isAnimationActive={false} />
+        <Line yAxisId="rate" dataKey="rate" name="On-time rate" stroke="var(--ink)" strokeWidth={1.6} dot={{ r: 2 }} isAnimationActive={false} connectNulls />
+      </ComposedChart>
+    </ResponsiveContainer>
+  </div>;
 }

@@ -58,6 +58,9 @@ test("demo snapshot reconciles totals, on-time rate and elapsed duration", () =>
   assert.equal(result.kpis.averageDays?.toFixed(2), "3.69");
   assert.equal(result.kpis.exceptions, 11);
   assert.equal(result.volume.length, 12);
+  assert.equal(result.performance.length, 12);
+  assert.equal(result.performance.reduce((sum, row) => sum + row.numerator, 0), 304);
+  assert.equal(result.performance.reduce((sum, row) => sum + (row.denominator ?? 0) - row.numerator, 0), 55);
 });
 
 test("December late deliveries use delivery date and ranking preserves denominators", () => {

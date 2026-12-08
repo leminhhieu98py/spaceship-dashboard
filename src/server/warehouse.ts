@@ -1,5 +1,5 @@
 import {
-  MAX_GROUPS, filterNames, finishAnalysis, isTimeGroup, toKpis, queryCoverage, emptyTotals,
+  MAX_GROUPS, filterNames, finishAnalysis, isTimeGroup, performanceQuery, toKpis, queryCoverage, emptyTotals,
   type Overview, type Query, type Group, type Totals,
 } from "../core/analytics";
 import { buildHistory, forecastMonths, type ForecastSelection } from "../core/forecast";
@@ -114,13 +114,17 @@ export async function readOverview(db: SQL, scope: Scope, query: Query, coverage
   const date = query.dateField === "deliveryDate" ? "delivery_date" : "order_date";
   const { where, args } = whereScope(scope, query.start, query.end, date, query);
   const state = queryCoverage(query, coverage);
-  const [kpis, volume, carriers, breakdown] = await Promise.all([
+  const [kpis, volume, carriers, breakdown, performance] = await Promise.all([
     state === "outside" ? Promise.resolve({ rows: [emptyTotals()] }) : db.query<Totals>(`SELECT ${aggregate} FROM logistics.orders WHERE ${where}`, args),
     readAnalysis(db, scope, { ...query, group: "month", metric: "orders" }, coverage),
     readAnalysis(db, scope, { ...query, group: "carrier", metric: "delayRate" }, coverage),
     readAnalysis(db, scope, { ...query, group: "status", metric: "orders" }, coverage),
+    readAnalysis(db, scope, { ...query, ...performanceQuery }, coverage),
   ]);
-  return { kpis: toKpis(kpis.rows[0]), volume: volume.rows, carriers: carriers.rows, breakdown: breakdown.rows, scope: query, coverage: state };
+  return {
+    kpis: toKpis(kpis.rows[0]), volume: volume.rows, carriers: carriers.rows, breakdown: breakdown.rows,
+    performance: performance.rows, scope: query, coverage: state,
+  };
 }
 
 export async function readHistory(db: SQL, scope: Scope, input: ForecastSelection, coverage: Coverage) {

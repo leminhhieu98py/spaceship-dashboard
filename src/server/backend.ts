@@ -90,11 +90,29 @@ async function createPostgresBackend(): Promise<Backend> {
   };
 }
 
+/** LRU of computed analyses keyed by dataset version and the validated query. Snapshots are immutable, so entries never go stale. */
+export function cachedAnalytics(version: string, analytical: Backend["analytical"], max = 500): Backend["analytical"] {
+  const entries = new Map<string, Analysis>();
+  return async (query, signal) => {
+    const key = version + ":" + JSON.stringify(query);
+    const hit = entries.get(key);
+    if (hit) {
+      entries.delete(key);
+      entries.set(key, hit);
+      return { ...hit, cached: true };
+    }
+    const result = await analytical(query, signal);
+    entries.set(key, result);
+    while (entries.size > max) entries.delete(entries.keys().next().value!);
+    return result;
+  };
+}
+
 let activeBackend: Promise<Backend> | undefined;
 export function getBackend() {
   if (process.env.DATA_MODE && !["demo", "postgres"].includes(process.env.DATA_MODE)) throw new Error("DATA_MODE must be demo or postgres.");
   const create = process.env.DATA_MODE === "postgres" ? createPostgresBackend : createDemoBackend;
-  activeBackend ??= create().catch((error) => {
+  activeBackend ??= create().then((backend) => ({ ...backend, analytical: cachedAnalytics(backend.dataset.version, backend.analytical) })).catch((error) => {
     activeBackend = undefined;
     throw error;
   });

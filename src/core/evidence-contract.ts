@@ -20,7 +20,7 @@ const value = z.strictObject({
 export const analysisResultSchema = z.strictObject({
   query: querySchema, coverage: z.enum(["full", "partial", "outside"]),
   rows: z.array(value).max(60), chart: z.enum(["metric", "line", "column", "hbar", "donut", "table"]), chartNote: z.string().max(300).nullable(),
-  truncated: z.boolean(), definition: z.string().max(500),
+  truncated: z.boolean(), definition: z.string().max(500), cached: z.literal(true).optional(),
 });
 
 const month = z.strictObject({ month: z.string().regex(/^\d{4}-\d{2}$/), units: z.number().nonnegative() });

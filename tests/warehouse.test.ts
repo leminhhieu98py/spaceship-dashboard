@@ -35,6 +35,7 @@ test("database aggregation matches the demo and prevents access to another datas
     const query = defaultQuery(meta.coverage);
     const result = await readOverview(db, scope, query, meta.coverage);
     assert.deepEqual(result.kpis, overview(dataset.orders, query).kpis);
+    assert.deepEqual(result.performance, overview(dataset.orders, query, meta.coverage).performance);
     const late = await readAnalysis(db, scope, { ...query, start: "2025-12-01", dateField: "deliveryDate", metric: "delayed" }, meta.coverage);
     assert.equal(late.rows[0].value, 4);
     const orderValue = await readAnalysis(db, scope, { ...query, metric: "orderValue" }, meta.coverage);

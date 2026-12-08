@@ -261,7 +261,8 @@ export function finishAnalysis(query: Query, entries: [string, Totals][], covera
     truncated: Math.max(priorCount, rows.length) > MAX_GROUPS, definition: metricDefinitions[query.metric],
   };
 }
-export type Analysis = ReturnType<typeof finishAnalysis>;
+/** `cached` is set by the result cache when the analysis was reused rather than recomputed. */
+export type Analysis = ReturnType<typeof finishAnalysis> & { cached?: true };
 
 export function analyze(orders: readonly Order[], query: Query, coverage?: Coverage): Analysis {
   const groups = new Map<string, Totals>();
@@ -277,6 +278,9 @@ export function analyze(orders: readonly Order[], query: Query, coverage?: Cover
   return finishAnalysis(query, [...groups], coverage);
 }
 
+/** On-time vs late by delivery month: numerator = on time, denominator - numerator = late. */
+export const performanceQuery = { metric: "onTimeRate", group: "month", dateField: "deliveryDate", limit: null, minSample: null, chart: "auto" } as const;
+
 export function overview(orders: readonly Order[], query: Query, coverage?: Coverage) {
   const total = emptyTotals();
   for (const order of orders) if (matches(order, query)) accumulate(total, order);
@@ -285,6 +289,7 @@ export function overview(orders: readonly Order[], query: Query, coverage?: Cove
     volume: analyze(orders, { ...query, metric: "orders", group: "month" }, coverage).rows,
     carriers: analyze(orders, { ...query, metric: "delayRate", group: "carrier" }, coverage).rows,
     breakdown: analyze(orders, { ...query, metric: "orders", group: "status" }, coverage).rows,
+    performance: analyze(orders, { ...query, ...performanceQuery }, coverage).rows,
     scope: query,
     coverage: queryCoverage(query, coverage),
   };

@@ -38,7 +38,7 @@ export type Memory = z.infer<typeof memorySchema>;
 export type Catalog = Partial<Record<"carrier" | "region" | "category" | "warehouse" | "destination" | "origin", string[]>>;
 
 export type Planner = "rules" | "model" | "cache";
-export type TraceStep = { tool: "query_orders" | "forecast_demand"; input: object; ms: number; rows: number };
+export type TraceStep = { tool: "query_orders" | "forecast_demand"; input: object; ms: number; rows: number; cached: boolean };
 export type Trace = { planner: Planner; model: string | null; plan: AgentPlan | null; notes: string[]; steps: TraceStep[]; totalMs: number };
 export type AgentEvent = "plan" | "tool_call" | "tool_result";
 
@@ -500,8 +500,8 @@ export async function runAgent(question: string, context: AgentContext): Promise
     const began = Date.now();
     const output = await context.analytical(input);
     const ms = Date.now() - began;
-    steps.push({ tool: "query_orders", input, ms, rows: output.rows.length });
-    context.onEvent?.("tool_result", { tool: "query_orders", rows: output.rows.length, ms });
+    steps.push({ tool: "query_orders", input, ms, rows: output.rows.length, cached: output.cached === true });
+    context.onEvent?.("tool_result", { tool: "query_orders", rows: output.rows.length, ms, cached: output.cached === true });
     return output;
   };
 
@@ -512,7 +512,7 @@ export async function runAgent(question: string, context: AgentContext): Promise
     const began = Date.now();
     const result = await context.forecast(input);
     const ms = Date.now() - began;
-    steps.push({ tool: "forecast_demand", input, ms, rows: result.history.length });
+    steps.push({ tool: "forecast_demand", input, ms, rows: result.history.length, cached: false });
     context.onEvent?.("tool_result", { tool: "forecast_demand", rows: result.history.length, ms });
     const prefix = sku?.split("-")[0]?.toUpperCase();
     const fallback = result.kind === "insufficient" && prefix ? (context.catalog?.category ?? categories).find((name) => name.toUpperCase() === prefix) : undefined;

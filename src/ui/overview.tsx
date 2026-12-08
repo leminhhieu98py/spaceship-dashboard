@@ -4,7 +4,7 @@ import { ArrowDownRight, ArrowUpRight, Box, CalendarDays, CheckCheck, Clock3, Pa
 import { useId } from "react";
 import type { Overview, Query } from "@/core/analytics";
 import type { Catalog } from "@/server/warehouse";
-import { Composition, DataChart } from "./charts";
+import { Composition, DataChart, PerformanceChart } from "./charts";
 import { displayDate, number, percent } from "./format";
 
 export function SelectFilter({ label, values, value, onChange }: { label: string; values: string[]; value: string | null; onChange: (value: string | null) => void }) {
@@ -82,6 +82,11 @@ export function OverviewView({ result, scope, catalog, pending, error, change, r
       <section className="surface panel delivery-panel">
         <div className="panel-heading"><div><h2>Delivery status</h2><p>All orders in the selected range</p></div></div>
         <Composition rows={result.breakdown} />
+      </section>
+      <section className="surface panel performance-panel">
+        <div className="panel-heading"><div><h2>Delivery performance</h2><p>Completed deliveries per delivery month, on time vs late</p></div>
+          <span className="chart-key"><i /> On time</span><span className="chart-key chart-key--late"><i /> Late</span></div>
+        <PerformanceChart rows={result.performance} />
       </section>
       <section className="surface panel carrier-panel" id="tour-evidence">
         <div className="panel-heading"><div><h2>Carrier reliability</h2><p>Ranked by the share of completed deliveries that arrived late</p></div><span className="chart-key"><ArrowDownRight size={15} /> Lower is better</span></div>

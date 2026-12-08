@@ -7,6 +7,8 @@ import { evidenceLinks, parseEvidenceHref } from "../src/core/citations";
 import { defaultQuery, analyze } from "../src/core/analytics";
 import { forecastSchema } from "../src/core/forecast";
 import { fitInWorker } from "../src/server/fit-worker";
+import { runAssistant } from "../src/server/assistant";
+import { createDemoBackend, cachedAnalytics } from "../src/server/backend";
 
 const coverage = { firstOrder: "2025-01-01", lastOrder: "2025-12-30", firstDelivery: "2025-01-02", lastDelivery: "2025-12-31", asOf: "2025-12-31" };
 
@@ -109,4 +111,26 @@ test("cancelling the response propagates an abort to the active task", async () 
   await reader.read();
   await reader.cancel();
   await aborted;
+});
+
+test("assistant streams plan and tool events before the computed result", async () => {
+  const events: string[] = [];
+  let result: Record<string, unknown> = {};
+  const emit = (type: string, data: object) => { events.push(type); if (type === "result") result = data as Record<string, unknown>; };
+  await runAssistant({ question: "Which carrier has the highest delay rate?", scope: defaultQuery(coverage) }, { id: "s1", secret: "an-independent-32-byte-test-key!" },
+    { emit, signal: new AbortController().signal }, async () => false);
+  const order = ["plan", "tool_call", "tool_result", "text", "result", "done"].map((name) => events.indexOf(name));
+  assert.ok(order.every((index, position) => index >= 0 && (position === 0 || index > order[position - 1])), events.join(","));
+  assert.equal((result.trace as { planner: string }).planner, "rules");
+});
+
+test("repeated analytics queries are served from the result cache", async () => {
+  const backend = await createDemoBackend();
+  const query = { ...defaultQuery(backend.dataset.coverage), metric: "delayRate" as const, group: "carrier" as const };
+  const analytical = cachedAnalytics(backend.dataset.version, backend.analytical);
+  const first = await analytical(query);
+  const second = await analytical(query);
+  assert.equal(first.cached, undefined);
+  assert.equal(second.cached, true);
+  assert.deepEqual(second.rows, first.rows);
 });

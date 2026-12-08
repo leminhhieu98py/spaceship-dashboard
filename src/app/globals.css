@@ -157,7 +157,8 @@
   .legend-list { list-style: none; display: grid; gap: 10px; }
   .legend-list li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 6px; color: var(--muted-strong); font-size: 10.5px; }
   .legend-list strong { color: var(--ink); font-size: 11px; }
-  .carrier-panel { grid-column: 1 / -1; }
+  .carrier-panel, .performance-panel { grid-column: 1 / -1; }
+  .chart-key--late i { background: var(--chart-amber); }
   .table-scroll { max-width: 100%; overflow-x: auto; }
   table { width: 100%; border-spacing: 0; font-size: 12px; text-align: left; }
   thead { background: var(--canvas); color: var(--muted-strong); }
