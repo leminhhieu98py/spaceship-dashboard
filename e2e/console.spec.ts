@@ -15,23 +15,35 @@ test("overview reconciles evidence and responds to carrier filters", async ({ pa
   await expect(page.getByRole("table", { name: "Monthly order counts" })).toContainText("75");
 });
 
-test("assistant retains a follow-up, shows evidence, and drafts a report", async ({ page }) => {
+const ask = async (page: import("@playwright/test").Page, text: string) => {
+  const before = await page.getByTestId("agent-turn").count();
+  await page.getByRole("textbox", { name: "Question" }).fill(text);
+  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  await expect(page.getByTestId("agent-turn")).toHaveCount(before + 1);
+  const turn = page.getByTestId("agent-turn").last();
+  await expect(turn.getByTestId("agent-result").or(turn.getByRole("alert"))).toBeVisible();
+  return turn;
+};
+
+test("assistant retains a follow-up, shows evidence and its trace, and drafts a report", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("link", { name: "Ask analytics" }).click();
-  const question = page.getByRole("textbox", { name: "Question" });
-  await question.fill("Show delayed orders by week in the last 3 months");
-  await page.getByRole("button", { name: "Ask" , exact: true }).click();
-  await expect(page.getByTestId("agent-result")).toContainText("2025-10-01");
-  await question.fill("Only UPS");
-  await page.getByRole("button", { name: "Ask", exact: true }).click();
-  await expect(page.getByTestId("agent-result")).toContainText("UPS");
-  await page.getByRole("button", { name: "View data" }).click();
-  await expect(page.getByRole("table", { name: "Underlying data" })).toBeVisible();
+  await page.getByRole("link", { name: "Ask AI" }).click();
+  const weekly = await ask(page, "Show delayed orders by week in the last 3 months");
+  await expect(weekly).toContainText("10 in total");
+  const narrowed = await ask(page, "Only UPS");
+  await expect(narrowed).toContainText("UPS");
+  await narrowed.getByRole("button", { name: "View data" }).click();
+  await expect(narrowed.getByRole("table", { name: "Underlying data" })).toContainText("partial");
   const evidence = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Export CSV" }).click();
+  await narrowed.getByRole("button", { name: "CSV" }).click();
   expect((await evidence).suggestedFilename()).toBe("analysis-evidence.csv");
-  await question.fill("Draft an operations report");
-  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const chart = page.waitForEvent("download");
+  await narrowed.getByRole("button", { name: "PNG" }).click();
+  expect((await chart).suggestedFilename()).toBe("spaceship-chart.png");
+  await narrowed.getByRole("button", { name: "How this was computed" }).click();
+  await expect(narrowed.getByLabel("How this was computed")).toContainText("Rule planner (no model call)");
+  await expect(narrowed.getByLabel("How this was computed")).toContainText("query_orders");
+  await ask(page, "Draft an operations report");
   await expect(page.getByRole("heading", { name: "Report draft" })).toBeVisible();
   const report = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download draft" }).click();
@@ -52,17 +64,42 @@ test("forecast shows validation, future values, and sparse-data recovery", async
 
 test("assistant links sparse forecasts to the available history and does not cite missing profit", async ({ page }) => {
   await page.goto("/#ask");
-  const input = page.getByRole("textbox", { name: "Question" });
-  await input.fill("Forecast CRAYON-0008 for the next 4 months");
-  await page.getByRole("button", { name: "Ask", exact: true }).click();
-  await expect(page.getByTestId("agent-result")).toContainText("Insufficient history");
-  await page.getByRole("link", { name: "Open historical demand" }).click();
-  await expect(page.getByRole("table", { name: "Historical demand" })).toBeVisible();
-  await page.getByRole("link", { name: "Back to assistant" }).click();
-  await input.fill("What is net profit after actual shipping costs?");
-  await page.getByRole("button", { name: "Ask", exact: true }).click();
-  await expect(page.getByTestId("agent-result")).toContainText("does not include");
-  await expect(page.getByTestId("agent-result").getByRole("link")).toHaveCount(0);
+  const sparse = await ask(page, "Forecast CRAYON-0008 for the next 4 months");
+  await expect(sparse).toContainText("Insufficient history");
+  await expect(page.getByRole("button", { name: "Forecast CRAYON for the next 4 months" })).toBeVisible();
+  await sparse.getByRole("link", { name: "Open historical demand" }).click();
+  await expect(page.getByRole("main").getByRole("table", { name: "Historical demand" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Logistics assistant" })).toBeVisible();
+  const profit = await ask(page, "What is net profit after actual shipping costs?");
+  await expect(profit).toContainText("does not include");
+  await expect(profit.getByRole("link")).toHaveCount(0);
+});
+
+test("ambiguous questions offer clickable measures and the answer is computed", async ({ page }) => {
+  await page.goto("/#ask");
+  const ambiguous = await ask(page, "Which carrier is the best?");
+  await expect(ambiguous).toContainText("Which measure should decide?");
+  await ambiguous.getByRole("button", { name: "Which carrier has the lowest delay rate?" }).click();
+  await expect(page.getByTestId("agent-turn")).toHaveCount(2);
+  await expect(page.getByTestId("agent-turn").last()).toContainText("DPD has the lowest delay rate");
+});
+
+test("the assistant is reachable from every view and history survives a reload", async ({ page }) => {
+  await page.goto("/");
+  for (const route of ["Forecast", "History", "Data sources", "Overview"]) {
+    await page.getByRole("link", { name: route, exact: true }).click();
+    await expect(page.getByRole("button", { name: "Open the logistics assistant" })).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Open the logistics assistant" }).click();
+  await ask(page, "How many orders were delivered late last month?");
+  await page.keyboard.press("Escape");
+  await page.getByRole("link", { name: "History", exact: true }).click();
+  await expect(page.getByTestId("history-item")).toContainText("Delivered late: 4");
+  await page.reload();
+  await expect(page.getByTestId("history-item")).toContainText("How many orders were delivered late last month?");
+  await page.getByRole("button", { name: "Re-run" }).click();
+  await expect(page.getByRole("dialog", { name: "Logistics assistant" })).toBeVisible();
+  await expect(page.getByTestId("agent-turn")).toHaveCount(2);
 });
 
 test("guided tour is dismissible and can be reopened", async ({ page }) => {
@@ -91,7 +128,7 @@ test("workspace views stay within the viewport and pages are free of runtime err
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
-  for (const route of ["Overview", "Ask analytics", "Forecast", "Data sources"]) {
+  for (const route of ["Overview", "Forecast", "History", "Data sources"]) {
     await page.getByRole("link", { name: route, exact: true }).click();
     await expect(page.getByRole("main")).toBeVisible();
     const width = await page.evaluate(() => ({
@@ -132,22 +169,22 @@ test("workspace uses a bright green accent with legible actions and mobile touch
   }
   await activeLink.focus();
   await page.keyboard.press("Tab");
-  await expect(page.getByRole("link", { name: "Ask analytics" })).toBeFocused();
+  await expect(page.getByRole("link", { name: "Forecast", exact: true })).toBeFocused();
 });
 
 test("assistant streams an answer and the citation opens the authorized evidence table", async ({ page }) => {
   await page.goto("/#ask");
-  await page.getByRole("textbox", { name: "Question" }).fill("How many orders were delivered late last month?");
   const response = page.waitForResponse((entry) => entry.url().endsWith("/api/assistant"));
-  await page.getByRole("button", { name: "Ask", exact: true }).click();
+  const turn = await ask(page, "How many orders were delivered late last month?");
   const stream = await response;
   expect(stream.headers()["content-type"]).toContain("text/event-stream");
-  await expect(page.getByTestId("agent-result")).toContainText("4");
+  await expect(turn).toContainText("Delivered late: 4");
   const frames = await stream.text();
-  expect(frames.indexOf("event: phase")).toBeLessThan(frames.indexOf("event: result"));
-  expect(frames).toContain('"step":"query_orders"');
+  for (const [earlier, later] of [["event: plan", "event: tool_call"], ["event: tool_call", "event: tool_result"], ["event: tool_result", "event: result"]]) {
+    expect(frames.indexOf(earlier)).toBeLessThan(frames.indexOf(later));
+  }
   expect(frames).toContain("event: done");
-  await page.getByRole("link", { name: "Open underlying data" }).click();
+  await turn.getByRole("link", { name: "Open underlying data" }).click();
   await expect(page.getByRole("heading", { name: "Analysis evidence" })).toBeVisible();
   await expect(page.getByRole("main")).toContainText("2025-12-01");
   await expect(page.getByRole("table", { name: "Underlying data" })).toContainText("4");

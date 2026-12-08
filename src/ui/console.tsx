@@ -1,22 +1,24 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Box, CircleHelp, Database, LayoutGrid, PanelLeftClose, PanelLeftOpen, Sparkles, TrendingUp } from "lucide-react";
+import { Box, CircleHelp, Database, History, LayoutGrid, PanelLeftClose, PanelLeftOpen, Sparkles, TrendingUp } from "lucide-react";
 import type { Driver } from "driver.js";
 import { type Overview, type Query } from "@/core/analytics";
 import type { Catalog, Dataset } from "@/server/warehouse";
 import { post } from "./api";
-import { AskView } from "./insights";
+import { AssistantDock } from "./assistant-dock";
 import { DataView } from "./data";
 import { EvidenceView } from "./evidence";
 import { displayDate } from "./format";
+import { HistoryView } from "./history";
 import { ForecastView } from "./predictions";
 import { OverviewView } from "./overview";
+import { useAssistant } from "./use-assistant";
 
 const views = [
   { value: "overview", label: "Overview", icon: LayoutGrid },
-  { value: "ask", label: "Ask analytics", icon: Sparkles },
   { value: "forecast", label: "Forecast", icon: TrendingUp },
+  { value: "history", label: "History", icon: History },
   { value: "data", label: "Data sources", icon: Database },
 ] as const;
 type View = (typeof views)[number]["value"];
@@ -33,14 +35,19 @@ export function OperationsConsole({ initial, dataset, catalog, mode, model }: {
   const [overview, setOverview] = useState(initial);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const [askRevision, setAskRevision] = useState(0);
+  const [dockOpen, setDockOpen] = useState(false);
   const overviewRequest = useRef<AbortController | null>(null);
   const tour = useRef<Driver | null>(null);
   const pageMain = useRef<HTMLElement | null>(null);
   const firstRender = useRef(true);
+  const validatedScope = error ? overview.scope : scope;
+  const assistant = useAssistant(validatedScope);
 
   useEffect(() => {
-    const update = () => setHash(window.location.hash);
+    const update = () => {
+      setHash(window.location.hash);
+      if (window.location.hash === "#ask") setDockOpen(true);
+    };
     update();
     window.addEventListener("hashchange", update);
     return () => {
@@ -63,7 +70,6 @@ export function OperationsConsole({ initial, dataset, catalog, mode, model }: {
   async function change(next: Query) {
     overviewRequest.current?.abort();
     setScope(next);
-    setAskRevision((value) => value + 1);
     setError("");
     setPending(false);
     if (next.start > next.end) {
@@ -85,14 +91,16 @@ export function OperationsConsole({ initial, dataset, catalog, mode, model }: {
 
   async function startTour() {
     navigate("overview");
+    setDockOpen(false);
     const { driver } = await import("driver.js");
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     tour.current?.destroy();
     const steps = [
       { element: "#tour-kpis", popover: { title: "Check service performance", description: "The five indicators follow the date, carrier, region, and warehouse filters." } },
       { element: "#tour-evidence", popover: { title: "Inspect the denominators", description: "Compare the late count and the completed count before deciding which carrier to investigate." } },
-      { element: "#nav-ask", popover: { title: "Ask a follow-up", description: "Use Ask analytics to investigate a change and view the underlying rows." } },
-      { element: "#nav-forecast", popover: { title: "Plan demand", description: "Forecast evaluates several models on historical periods and shows its planning assumptions." } },
+      { element: "#assistant-launcher", popover: { title: "Ask in plain language", description: "The assistant is available on every screen. It answers with a computed chart or number, shows how it was computed, and links to the rows behind it." } },
+      { element: "#nav-forecast", popover: { title: "Plan demand", description: "Forecast compares several models on historical months and recommends a quantity with safety stock." } },
+      { element: "#nav-history", popover: { title: "Revisit questions", description: "History keeps your questions in this browser so you can re-run them or reopen the evidence." } },
     ].filter(({ element }) => Boolean(document.querySelector(element)));
     if (!steps.length) return;
     tour.current = driver({
@@ -104,7 +112,6 @@ export function OperationsConsole({ initial, dataset, catalog, mode, model }: {
     tour.current.drive();
   }
 
-  const validatedScope = error ? overview.scope : scope;
   return <div className={"console" + (collapsed ? " console--collapsed" : "")}>
     <a className="skip-link" href="#content" onClick={(event) => {
       event.preventDefault();
@@ -118,6 +125,7 @@ export function OperationsConsole({ initial, dataset, catalog, mode, model }: {
         <nav aria-label="Workspace">
           {views.map(({ value, label, icon: Icon }) => <a key={value} href={"#" + value} id={"nav-" + value} title={label} aria-current={view === value ? "page" : undefined}
             onClick={(event) => { event.preventDefault(); navigate(value); }}><Icon size={17} /><span>{label}</span></a>)}
+          <a href="#ask" id="nav-ask" title="Ask AI" onClick={(event) => { event.preventDefault(); setDockOpen(true); }}><Sparkles size={17} /><span>Ask AI</span></a>
         </nav>
       </div>
       <div className="sidebar-footer">
@@ -127,19 +135,20 @@ export function OperationsConsole({ initial, dataset, catalog, mode, model }: {
         </button>
       </div>
     </aside>
-    <div className="app-body">
+    <div className={"app-body" + (dockOpen ? " app-body--dock" : "")}>
       <div className="topbar"><div className="breadcrumb"><span>Workspace</span><span aria-hidden="true">/</span><strong>{view === "evidence" ? "Analysis evidence" : views.find(({ value }) => value === view)?.label}</strong></div>
         <button className="text-button tour-button" onClick={() => void startTour()}><CircleHelp size={17} /> Quick tour</button>
       </div>
       <main id="content" ref={pageMain} tabIndex={-1} className="workspace">
         {view === "overview" && <OverviewView result={overview} scope={scope} catalog={catalog} pending={pending} error={error} change={(next) => void change(next)}
-          reset={() => void change(initial.scope)} ask={() => navigate("ask")} />}
-        <div hidden={view !== "ask"}><AskView key={askRevision} scope={validatedScope} model={model}
-          apply={(query) => { void change({ ...query, group: "none", metric: "orders" }); navigate("overview"); }} /></div>
+          reset={() => void change(initial.scope)} ask={() => setDockOpen(true)} />}
         {view === "forecast" && <ForecastView catalog={catalog} scope={validatedScope} />}
+        {view === "history" && <HistoryView assistant={assistant} rerun={(question) => { setDockOpen(true); void assistant.ask(question); }} />}
         {view === "data" && <DataView dataset={dataset} mode={mode} />}
         {view === "evidence" && <EvidenceView key={hash} hash={hash} />}
       </main>
     </div>
+    <AssistantDock assistant={assistant} open={dockOpen} setOpen={setDockOpen} model={model}
+      apply={(query) => { void change({ ...query, group: "none", metric: "orders", limit: null, minSample: null, chart: "auto" }); navigate("overview"); }} />
   </div>;
 }

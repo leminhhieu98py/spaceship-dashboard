@@ -42,7 +42,7 @@ export function EvidenceView({ hash }: { hash: string }) {
 
   return <div ref={region}>
     <header className="page-heading"><div><h1>Analysis evidence</h1><p>Reopen the same calculation, filters, and snapshot used in the assistant’s answer.</p></div>
-      <a href="#ask" className="evidence-back"><ArrowLeft size={16} /> Back to assistant</a></header>
+      <a href="#overview" className="evidence-back"><ArrowLeft size={16} /> Back to overview</a></header>
     {(!input || error) && <p className="notice notice--error" role="alert">{error || "This evidence link is incomplete or invalid."}</p>}
     {input && !response && !error && <p className="notice" role="status">Verifying cited evidence through MCP…</p>}
     {response && <>
