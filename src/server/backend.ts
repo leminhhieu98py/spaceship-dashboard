@@ -18,7 +18,7 @@ export type Backend = {
   forecast: (selection: ForecastInput, signal?: AbortSignal) => Promise<Forecast>;
 };
 
-const catalogFields = ["carrier", "region", "category", "warehouse"] as const;
+const catalogFields = ["carrier", "region", "category", "warehouse", "destination", "origin"] as const;
 
 function demoCatalog(orders: readonly Order[]): Catalog {
   return Object.fromEntries(catalogFields.map((key) => [

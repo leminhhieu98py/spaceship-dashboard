@@ -1,5 +1,5 @@
 import {
-  MAX_GROUPS, filterNames, finishAnalysis, toKpis, queryCoverage, emptyTotals,
+  MAX_GROUPS, filterNames, finishAnalysis, isTimeGroup, toKpis, queryCoverage, emptyTotals,
   type Overview, type Query, type Group, type Totals,
 } from "../core/analytics";
 import { buildHistory, forecastMonths, type ForecastSelection } from "../core/forecast";
@@ -8,7 +8,7 @@ import type { Coverage } from "../core/orders";
 export type Scope = { workspace: string; id: string };
 export type SQL = { query<T extends Record<string, unknown>>(text: string, parameters?: unknown[]): Promise<{ rows: T[] }> };
 export type Dataset = { name: string; version: string; count: number; coverage: Coverage };
-export type Catalog = Record<"carrier" | "region" | "category" | "warehouse", string[]>;
+export type Catalog = Record<"carrier" | "region" | "category" | "warehouse" | "destination" | "origin", string[]>;
 
 export async function readDataset(db: SQL, scope: Scope): Promise<Dataset> {
   const { rows } = await db.query<Dataset>(`SELECT name, version, row_count::int AS count,
@@ -20,8 +20,11 @@ export async function readDataset(db: SQL, scope: Scope): Promise<Dataset> {
   return rows[0];
 }
 
-const dimensions = { carrier: "carrier", region: "region", category: "category", warehouse: "warehouse", sku: "sku" } as const;
-const catalogDimensions = ["carrier", "region", "warehouse", "category"] as const;
+const dimensions = {
+  carrier: "carrier", region: "region", category: "category", warehouse: "warehouse", sku: "sku",
+  status: "status", destination: "destination", origin: "origin", client: "client_id",
+} as const;
+const catalogDimensions = ["carrier", "region", "warehouse", "category", "destination", "origin"] as const;
 const aggregate = `count(*)::int AS orders,
   count(*) FILTER (WHERE delivery_date IS NOT NULL AND status = 'delivered')::int AS delivered,
   count(*) FILTER (WHERE delivery_date IS NOT NULL AND status = 'delayed')::int AS delayed,
@@ -44,7 +47,7 @@ export async function readCatalog(db: SQL, scope: Scope): Promise<Catalog> {
   return Object.fromEntries(entries) as Catalog;
 }
 
-function whereScope(scope: Scope, start: string, end: string, date: string, filters: Pick<Query, typeof filterNames[number]>) {
+function whereScope(scope: Scope, start: string, end: string, date: string, filters: Partial<Record<typeof filterNames[number], string | null>>) {
   const args: unknown[] = [scope.workspace, scope.id, start, end];
   let where = `workspace_id = $1 AND dataset_id = $2 AND ${date} BETWEEN $3::date AND $4::date`;
   for (const name of filterNames) {
@@ -59,8 +62,8 @@ function whereScope(scope: Scope, start: string, end: string, date: string, filt
 function groupExpression(group: Group, date: string) {
   const groups: Record<Group, string> = {
     none: "'Total'::text", day: `${date}::text`, week: `date_trunc('week', ${date}::timestamp)::date::text`,
-    month: `to_char(${date}, 'YYYY-MM')`, carrier: "carrier", destination: "destination",
-    status: "status", category: "category", warehouse: "warehouse", region: "region", sku: "sku",
+    month: `to_char(${date}, 'YYYY-MM')`, carrier: "carrier", destination: "destination", origin: "origin",
+    status: "status", category: "category", warehouse: "warehouse", region: "region", sku: "sku", client: "client_id",
   };
   return groups[group];
 }
@@ -76,17 +79,33 @@ const orderExpressions: Record<Query["metric"], string> = {
   promotionShare: '"promotionOrders"::double precision / nullif("promotionKnown", 0)',
 };
 
+// Mirrors sampleSize(toRow(...)) in core/analytics: denominator when the metric has one, otherwise the count itself.
+const sampleExpressions: Record<Query["metric"], string> = {
+  orders: "orders", delivered: "delivered", delayed: "delayed", quantity: "quantity",
+  onTimeRate: "(delivered + delayed)", delayRate: "(delivered + delayed)", averageDays: "(delivered + delayed)",
+  orderValue: '"valuedOrders"', averageOrderValue: '"valuedOrders"',
+  promotionOrders: '"promotionKnown"', promotionShare: '"promotionKnown"',
+};
+
 export async function readAnalysis(db: SQL, scope: Scope, query: Query, coverage: Coverage) {
   if (queryCoverage(query, coverage) === "outside") return finishAnalysis(query, [], coverage);
   const date = query.dateField === "deliveryDate" ? "delivery_date" : "order_date";
   const { where, args } = whereScope(scope, query.start, query.end, date, query);
   const group = groupExpression(query.group, date);
   const direction = query.ranking === "asc" ? "ASC" : "DESC";
-  const sort = ["day", "week", "month"].includes(query.group) ? "label" : `${orderExpressions[query.metric]} ${direction} NULLS LAST, label`;
+  const time = isTimeGroup(query.group);
+  const sort = time ? "label" : `${orderExpressions[query.metric]} ${direction} NULLS LAST, label`;
+  const categorical = !time && query.group !== "none";
+  let sample = "";
+  if (categorical && query.minSample) {
+    args.push(query.minSample);
+    sample = `WHERE ${sampleExpressions[query.metric]} >= $${args.length}::int`;
+  }
+  const cap = Math.min(categorical && query.limit ? query.limit : MAX_GROUPS, MAX_GROUPS);
   const { rows } = await db.query<Totals & { label: string; groups: number }>(
     `WITH grouped AS (SELECT ${group} AS label, ${aggregate}
      FROM logistics.orders WHERE ${where} ${query.group === "none" ? "" : "GROUP BY 1"})
-     SELECT *, count(*) OVER ()::int AS groups FROM grouped ORDER BY ${sort} LIMIT ${MAX_GROUPS}`, args,
+     SELECT *, count(*) OVER ()::int AS groups FROM grouped ${sample} ORDER BY ${sort} LIMIT ${cap}`, args,
   );
   return finishAnalysis(query, rows.map(({ label, groups: _groups, ...totals }) => [label, totals]), coverage, rows[0]?.groups ?? 0);
 }

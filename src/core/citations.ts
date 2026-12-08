@@ -1,4 +1,4 @@
-import type { AgentResult } from "./agent";
+import type { AgentOutcome } from "./agent";
 import { metricLabels } from "./analytics";
 import { evidenceSchema, type EvidenceRequest } from "./evidence-contract";
 
@@ -11,6 +11,9 @@ export function evidenceHref(request: EvidenceRequest) {
   return "#evidence?" + params.toString();
 }
 
+const numeric = (fields: Record<string, string>, names: string[]) =>
+  Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, names.includes(key) && /^\d{1,7}$/.test(value) ? Number(value) : value]));
+
 export function parseEvidenceHref(hash: string): EvidenceRequest | undefined {
   if (!hash.startsWith("#evidence?") || hash.length > 8_192) return;
   const params = new URLSearchParams(hash.slice("#evidence?".length));
@@ -18,13 +21,13 @@ export function parseEvidenceHref(hash: string): EvidenceRequest | undefined {
   const values = Object.fromEntries(params);
   const { kind, version, focus, ...fields } = values;
   const candidate = kind === "analytics"
-    ? { kind, version, focus, query: fields }
+    ? { kind, version, focus, query: numeric(fields, ["limit", "minSample"]) }
     : { kind, version, focus, selection: { ...fields, horizon: Number(fields.horizon) } };
   const result = evidenceSchema.safeParse(candidate);
   if (result.success) return result.data;
 }
 
-export function evidenceLinks(result: AgentResult, version: string): Citation[] {
+export function evidenceLinks(result: AgentOutcome, version: string): Citation[] {
   if (result.kind === "analytics") {
     const { query, chart } = result.result;
     const links: Citation[] = [];

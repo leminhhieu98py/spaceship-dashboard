@@ -18,7 +18,7 @@ const value = z.strictObject({
 });
 export const analysisResultSchema = z.strictObject({
   query: querySchema, coverage: z.enum(["full", "partial", "outside"]),
-  rows: z.array(value).max(60), chart: z.enum(["metric", "line", "bar", "donut"]),
+  rows: z.array(value).max(60), chart: z.enum(["metric", "line", "column", "hbar", "donut", "table"]), chartNote: z.string().max(300).nullable(),
   truncated: z.boolean(), definition: z.string().max(500),
 });
 
@@ -47,7 +47,7 @@ export const snapshotCatalogSchema = z.strictObject({
       lastDelivery: z.iso.date().nullable(), asOf: z.iso.date(), orderAsOf: z.iso.date().optional(),
     }),
   }),
-  catalog: z.strictObject({ carrier: dimValues, region: dimValues, category: dimValues, warehouse: dimValues }),
+  catalog: z.strictObject({ carrier: dimValues, region: dimValues, category: dimValues, warehouse: dimValues, destination: dimValues, origin: dimValues }),
   metrics: z.array(z.strictObject({ id: z.enum(metricNames), title: z.string(), definition: z.string() })),
   dimensions: z.array(z.enum(groupNames)),
   dateFields: z.array(z.enum(dateFields)),

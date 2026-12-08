@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseOrders } from "../src/core/orders";
 import { defaultQuery, analyze } from "../src/core/analytics";
-import { runAgent, interpretLocally } from "../src/core/agent";
+import { runAgent, interpretLocally, planConfidence } from "../src/core/agent";
 import { fitForecast, forecastMonths } from "../src/core/forecast";
 import { decodeMemory, encodeMemory } from "../src/server/memory";
 
@@ -88,7 +88,7 @@ test("an order coverage watermark excludes an incomplete month despite later del
 test("unknown model tools and extra permission fields cannot reach computation", async () => {
   for (const unsupported of [{ tool: "unexpected_tool" }, { ...interpretLocally("total orders", context().coverage), workspaceId: "other" }]) {
     let calls = 0;
-    const result = await runAgent("total orders", {
+    const result = await runAgent("orders excluding GLS", {
       ...context(),
       provider: async () => unsupported,
       analytical: async (input) => { calls++; return context().analytical(input); },
@@ -222,4 +222,107 @@ test("model search picks a linear trend for a clean trend without looking into h
   if (forecast.kind !== "forecast") return;
   assert.equal(forecast.method, "linear");
   assert.deepEqual(forecast.values.map(({ units }) => units), [34, 36]);
+});
+
+test("local planner resolves a bare year and reports missing coverage instead of the default scope", async () => {
+  const ctx = context();
+  const plan = interpretLocally("Show orders in 2027", ctx.coverage);
+  assert.equal(plan.start, "2027-01-01");
+  assert.equal(plan.end, "2027-12-31");
+  const result = await runAgent("Show orders in 2027", ctx);
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") {
+    assert.equal(result.result.coverage, "outside");
+    assert.match(result.answer, /no source coverage/i);
+  }
+});
+
+test("local planner parses top N over a categorical dimension", async () => {
+  const ctx = context();
+  const plan = interpretLocally("Top 5 destinations by order volume", ctx.coverage);
+  assert.equal(plan.group, "destination");
+  assert.equal(plan.metric, "orders");
+  assert.equal(plan.limit, 5);
+  const result = await runAgent("Top 5 destinations by order volume", ctx);
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") assert.equal(result.result.rows.length, 5);
+});
+
+test("local planner applies a minimum sample before ranking", async () => {
+  const ctx = context();
+  const question = "Which carrier has the highest delay rate with at least 20 deliveries?";
+  assert.equal(interpretLocally(question, ctx.coverage).minSample, 20);
+  const result = await runAgent(question, ctx);
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") {
+    assert.equal(result.result.rows[0].label, "USPS");
+    assert.ok(result.result.rows.every(({ denominator }) => (denominator ?? 0) >= 20));
+  }
+});
+
+test("an explicit chart request is honoured when it fits the result", async () => {
+  const ctx = context();
+  const result = await runAgent("Show revenue by category as a pie chart", ctx);
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") {
+    assert.equal(result.result.query.chart, "donut");
+    assert.equal(result.result.chart, "donut");
+  }
+  const rate = await runAgent("Show delay rate by carrier as a pie chart", ctx);
+  assert.equal(rate.kind, "analytics");
+  if (rate.kind === "analytics") {
+    assert.equal(rate.result.chart, "hbar");
+    assert.match(rate.answer, /pie chart does not suit/i);
+  }
+});
+
+test("month versus month compares the later month with the earlier one", async () => {
+  const result = await runAgent("delays in December 2025 vs November 2025", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.equal(result.result.query.start, "2025-12-01");
+  assert.equal(result.comparison?.query.start, "2025-11-01");
+  assert.equal(result.comparison?.query.end, "2025-11-30");
+});
+
+test("ambiguous best carrier asks which measure to use", async () => {
+  const result = await runAgent("Which carrier is the best?", context());
+  assert.equal(result.kind, "clarify");
+  assert.ok(result.suggestions.includes("Which carrier has the lowest delay rate?"));
+  assert.ok(result.suggestions.includes("Which carrier has the most orders?"));
+});
+
+test("unrecognised numbers and exclusions lower planner confidence", () => {
+  const coverage = context().coverage;
+  for (const question of ["orders above 50 units", "orders excluding UPS", "orders between 3 and 5 days"]) {
+    assert.equal(planConfidence(question, interpretLocally(question, coverage)).confident, false, question);
+  }
+  for (const question of ["Show delayed orders by week for the last 3 months", "Which carrier has the highest delay rate?", "How many orders were delivered late last month?", "Top 5 destinations by order volume", "How many orders in Q4 2025?"]) {
+    assert.equal(planConfidence(question, interpretLocally(question, coverage)).confident, true, question);
+  }
+});
+
+test("without a model an unconfident question is clarified, never answered from the default scope", async () => {
+  let calls = 0;
+  const ctx = context();
+  const result = await runAgent("orders excluding UPS", { ...ctx, analytical: async (q) => { calls++; return ctx.analytical(q); } });
+  assert.equal(result.kind, "clarify");
+  assert.equal(calls, 0);
+});
+
+test("new dimensions group by origin and filter by status", async () => {
+  const ctx = context();
+  const result = await runAgent("orders by origin", ctx);
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") {
+    assert.equal(result.result.query.group, "origin");
+    assert.equal(result.result.rows[0].label, "London, UK");
+    assert.equal(result.result.rows[0].value, 54);
+  }
+  const transit = await runAgent("How many in transit orders by carrier?", ctx);
+  assert.equal(transit.kind, "analytics");
+  if (transit.kind === "analytics") {
+    assert.equal(transit.result.query.status, "in_transit");
+    assert.equal(transit.result.rows.reduce((sum, row) => sum + (row.value ?? 0), 0), 27);
+  }
 });

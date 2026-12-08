@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 import { readDataset, readAnalysis, readOverview, readHistory } from "../src/server/warehouse";
 import { insertSnapshot, tenantPattern } from "../src/server/import-snapshot";
-import { defaultQuery, overview } from "../src/core/analytics";
+import { analyze, defaultQuery, overview } from "../src/core/analytics";
 import { forecastSchema } from "../src/core/forecast";
 import { parseOrders } from "../src/core/orders";
 
@@ -41,6 +41,12 @@ test("database aggregation matches the demo and prevents access to another datas
     assert.equal(orderValue.rows[0].value, 13657.85);
     const rank = await readAnalysis(db, scope, { ...query, metric: "delayRate", group: "carrier" }, meta.coverage);
     assert.equal(rank.rows[0].label, "GLS");
+    const sampled = { ...query, metric: "delayRate" as const, group: "carrier" as const, minSample: 20, limit: 3 };
+    const sql = await readAnalysis(db, scope, sampled, meta.coverage);
+    assert.deepEqual(sql.rows, analyze(dataset.orders, sampled, meta.coverage).rows);
+    assert.deepEqual(sql.rows.map(({ label }) => label), ["USPS", "UPS", "Royal Mail"]);
+    const origin = await readAnalysis(db, scope, { ...query, group: "origin", status: "in_transit" }, meta.coverage);
+    assert.deepEqual(origin.rows, analyze(dataset.orders, { ...query, group: "origin", status: "in_transit" }, meta.coverage).rows);
     const history = await readHistory(db, scope, forecastSchema.parse({ horizon: 4, category: "CRAYON" }), meta.coverage);
     assert.equal(history[0].units, 60);
     assert.equal(history.at(-1)?.units, 16);

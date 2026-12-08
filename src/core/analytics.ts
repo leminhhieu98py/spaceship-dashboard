@@ -1,17 +1,30 @@
 import { z } from "zod";
-import { calendarDate, type Coverage, type Order } from "./orders";
+import { calendarDate, statuses, type Coverage, type Order } from "./orders";
 
 export const metricNames = ["orders", "delivered", "delayed", "onTimeRate", "delayRate", "averageDays", "quantity", "orderValue", "averageOrderValue", "promotionOrders", "promotionShare"] as const;
-export const groupNames = ["none", "day", "week", "month", "carrier", "destination", "status", "category", "warehouse", "region", "sku"] as const;
+export const groupNames = ["none", "day", "week", "month", "carrier", "destination", "origin", "status", "category", "warehouse", "region", "sku", "client"] as const;
 export const dateFields = ["orderDate", "deliveryDate"] as const;
 export const rankingDirections = ["desc", "asc"] as const;
-export const filterNames = ["carrier", "region", "category", "sku", "warehouse"] as const;
+export const filterNames = ["carrier", "region", "category", "sku", "warehouse", "status", "destination", "origin", "client"] as const;
+export const chartRequests = ["auto", "bar", "line", "donut", "table"] as const;
 export const MAX_QUERY_DAYS = 1_096;
 export const MAX_GROUPS = 60;
 export type Metric = (typeof metricNames)[number];
 export type Group = (typeof groupNames)[number];
-export type Chart = "metric" | "line" | "bar" | "donut";
+export type Chart = "metric" | "line" | "column" | "hbar" | "donut" | "table";
 export type Filter = (typeof filterNames)[number];
+export type ChartRequest = (typeof chartRequests)[number];
+export const timeGroups = ["day", "week", "month"] as const;
+export const isTimeGroup = (group: Group) => (timeGroups as readonly string[]).includes(group);
+type Dimension = Exclude<Group, "none" | "day" | "week" | "month">;
+export const dimensionFields: Record<Dimension, keyof Order> = {
+  carrier: "carrier", destination: "destination", origin: "origin", status: "status", category: "category",
+  warehouse: "warehouse", region: "region", sku: "sku", client: "clientId",
+};
+export const filterFields: Record<Filter, keyof Order> = {
+  carrier: "carrier", region: "region", category: "category", sku: "sku", warehouse: "warehouse",
+  status: "status", destination: "destination", origin: "origin", client: "clientId",
+};
 export type QueryRow = { label: string; value: number | null; numerator: number; denominator: number | null };
 export type Kpis = {
   orders: number;
@@ -32,6 +45,10 @@ export const querySchema = z.object({
   group: z.enum(groupNames).default("none"),
   ranking: z.enum(rankingDirections).default("desc"),
   carrier: filter, region: filter, category: filter, sku: filter, warehouse: filter,
+  status: z.enum(statuses).nullable().default(null), destination: filter, origin: filter, client: filter,
+  limit: z.number().int().min(1).max(MAX_GROUPS).nullable().default(null),
+  minSample: z.number().int().min(1).max(1_000_000).nullable().default(null),
+  chart: z.enum(chartRequests).default("auto"),
 }).strict().refine(({ start, end }) => start <= end && daysBetween(start, end) < MAX_QUERY_DAYS, {
   message: "Use an ordered date range of up to three years.",
 });
@@ -88,8 +105,22 @@ export function defaultQuery(coverage: Coverage): Query {
 export function chooseChart(group: Group, metric: Metric): Chart {
   if (group === "none") return "metric";
   if (group === "status" && metric === "orders") return "donut";
-  if (["day", "week", "month"].includes(group) && !["delayed", "delivered", "quantity", "promotionOrders"].includes(metric)) return "line";
-  return "bar";
+  if (isTimeGroup(group)) return ["delayed", "delivered", "quantity", "promotionOrders"].includes(metric) ? "column" : "line";
+  return "hbar";
+}
+
+const additiveMetrics: readonly Metric[] = ["orders", "delivered", "delayed", "quantity", "orderValue", "promotionOrders"];
+export function resolveChart(query: Query, rowCount: number): { chart: Chart; chartNote: string | null } {
+  const chart = chooseChart(query.group, query.metric);
+  const shape = chart === "hbar" || chart === "column" ? "bars" : chart === "line" ? "a line" : "a " + chart;
+  if (query.chart === "auto" || query.group === "none") return { chart, chartNote: null };
+  const time = isTimeGroup(query.group);
+  if (query.chart === "table") return { chart: "table", chartNote: null };
+  if (query.chart === "bar") return { chart: time ? "column" : "hbar", chartNote: null };
+  if (query.chart === "line") return time ? { chart: "line", chartNote: null }
+    : { chart, chartNote: "A line chart needs a time dimension, so this result is shown as " + shape + "." };
+  if (!time && additiveMetrics.includes(query.metric) && rowCount <= 8) return { chart: "donut", chartNote: null };
+  return { chart, chartNote: "A pie chart does not suit this result (it needs additive values across at most 8 categories), so it is shown as " + shape + "." };
 }
 
 export function labelFor(order: Order, query: Query, date: string) {
@@ -97,13 +128,13 @@ export function labelFor(order: Order, query: Query, date: string) {
   if (query.group === "month") return date.slice(0, 7);
   if (query.group === "week") return weekStart(date);
   if (query.group === "day") return date;
-  return order[query.group];
+  return String(order[dimensionFields[query.group]]);
 }
 
 export function matches(order: Order, query: Query) {
   const date = order[query.dateField];
   return date && date >= query.start && date <= query.end
-    && filterNames.every((name) => !query[name] || query[name].toLowerCase() === order[name].toLowerCase());
+    && filterNames.every((name) => !query[name] || query[name].toLowerCase() === String(order[filterFields[name]]).toLowerCase());
 }
 
 export type Totals = {
@@ -172,6 +203,8 @@ export function toRow(label: string, metric: Metric, total: Totals): QueryRow {
   return { label, value: ratio ? (completed ? numerator / completed : null) : numerator, numerator, denominator: ratio ? completed : null };
 }
 
+export const sampleSize = (row: QueryRow) => row.denominator ?? row.numerator;
+
 export function queryCoverage(query: Query, coverage?: Coverage): CoverageStatus {
   if (!coverage) return "full";
   const first = query.dateField === "deliveryDate" ? coverage.firstDelivery : coverage.firstOrder;
@@ -203,16 +236,20 @@ export function finishAnalysis(query: Query, entries: [string, Totals][], covera
     for (const label of labels) if (!groups.has(label)) groups.set(label, emptyTotals());
   }
   if (state !== "outside" && query.group === "none" && !groups.size) groups.set("Total", emptyTotals());
-  const rows = state === "outside" ? [] : Array.from(groups, ([label, group]) => toRow(label, query.metric, group));
-  if (["day", "week", "month"].includes(query.group)) rows.sort((a, b) => a.label.localeCompare(b.label));
+  const time = isTimeGroup(query.group);
+  let rows = state === "outside" ? [] : Array.from(groups, ([label, group]) => toRow(label, query.metric, group));
+  if (query.minSample && !time && query.group !== "none") rows = rows.filter((row) => sampleSize(row) >= query.minSample!);
+  if (time) rows.sort((a, b) => a.label.localeCompare(b.label));
   else rows.sort((a, b) => {
     if (a.value === null && b.value !== null) return 1;
     if (b.value === null && a.value !== null) return -1;
     const direction = query.ranking === "asc" ? 1 : -1;
     return direction * ((a.value ?? 0) - (b.value ?? 0)) || a.label.localeCompare(b.label);
   });
+  const cap = Math.min(!time && query.limit ? query.limit : MAX_GROUPS, MAX_GROUPS);
+  const shown = rows.slice(0, cap);
   return {
-    query, coverage: state, rows: rows.slice(0, MAX_GROUPS), chart: chooseChart(query.group, query.metric),
+    query, coverage: state, rows: shown, ...resolveChart(query, shown.length),
     truncated: Math.max(priorCount, rows.length) > MAX_GROUPS, definition: metricDefinitions[query.metric],
   };
 }

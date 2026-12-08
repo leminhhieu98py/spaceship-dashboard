@@ -67,7 +67,7 @@ test("December late deliveries use delivery date and ranking preserves denominat
   assert.equal(dec.rows[0].value, 4);
   const carriers = analyze(orders, { ...scope, metric: "delayRate", group: "carrier" });
   assert.deepEqual(carriers.rows[0], { label: "GLS", value: 2 / 7, numerator: 2, denominator: 7 });
-  assert.equal(carriers.chart, "bar");
+  assert.equal(carriers.chart, "hbar");
 });
 
 test("out-of-coverage, no matching orders and zero delay have different results", () => {
@@ -80,7 +80,9 @@ test("out-of-coverage, no matching orders and zero delay have different results"
 
 test("semantic chart choice matches trend, ranking, composition and scalar questions", () => {
   assert.equal(chooseChart("month", "orders"), "line");
-  assert.equal(chooseChart("month", "delayed"), "bar");
+  assert.equal(chooseChart("month", "onTimeRate"), "line");
+  assert.equal(chooseChart("week", "delayed"), "column");
+  assert.equal(chooseChart("carrier", "delayRate"), "hbar");
   assert.equal(chooseChart("status", "orders"), "donut");
   assert.equal(chooseChart("none", "orders"), "metric");
 });

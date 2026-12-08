@@ -14,6 +14,21 @@ export function DataChart({ rows, chart, metric }: { rows: QueryRow[]; chart: Ch
   if (chart === "metric") return <p className="chart-value">{formatMetric(rows[0]?.value ?? null, metric)}</p>;
   if (chart === "donut") return <Composition rows={rows} />;
   const data = rows.map((row) => ({ ...row, name: displayLabel(row.label) }));
+  if (chart === "table") return <div className="table-scroll"><table aria-label="Result values">
+    <thead><tr><th scope="col">Group</th><th scope="col" className="numeric">Value</th></tr></thead>
+    <tbody>{data.map(({ label, name, value }) => <tr key={label}><th scope="row">{name}</th><td className="numeric">{formatMetric(value, metric)}</td></tr>)}</tbody>
+  </table></div>;
+  if (chart === "hbar") return <div className="chart chart--ranking" role="img" aria-label="Values ranked by selected dimension" style={{ height: Math.max(160, data.length * 30 + 40) }}>
+    <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 480, height: Math.max(160, data.length * 30 + 40) }}>
+      <ComposedChart data={data} layout="vertical" margin={{ top: 4, right: 16, left: 8, bottom: 4 }}>
+        <CartesianGrid horizontal={false} stroke="var(--chart-grid)" strokeDasharray="3 4" />
+        <XAxis type="number" tick={axis} tickLine={false} axisLine={false} tickFormatter={(v) => formatMetric(v, metric)} />
+        <YAxis type="category" dataKey="name" tick={axis} tickLine={false} axisLine={false} width={112} interval={0} />
+        <Tooltip formatter={(v) => formatMetric(Number(v), metric)} cursor={{ fill: "var(--chart-fill)" }} contentStyle={tooltipStyle} />
+        <Bar dataKey="value" name="Value" fill={color} radius={[0, 4, 4, 0]} maxBarSize={22} isAnimationActive={false} />
+      </ComposedChart>
+    </ResponsiveContainer>
+  </div>;
   return <div className="chart chart--trend" role="img" aria-label={chart === "line" ? "Trend over the selected period" : "Values by selected dimension"}>
     <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 480, height: 236 }}>
       <ComposedChart data={data} margin={{ top: 12, right: 10, left: -10, bottom: 3 }}>

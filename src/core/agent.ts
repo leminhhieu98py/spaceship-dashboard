@@ -1,10 +1,10 @@
 import { z } from "zod";
 import {
-  dateFields, groupNames, metricNames, rankingDirections, daysBetween, MAX_GROUPS, monthStart, shiftDay, shiftMonth, querySchema, metricLabels, isCurrency, isPercentage,
-  type Analysis, type Query,
+  chartRequests, dateFields, groupNames, metricNames, rankingDirections, daysBetween, MAX_GROUPS, monthStart, shiftDay, shiftMonth, querySchema, metricLabels, isCurrency, isPercentage,
+  type Analysis, type Group, type Query,
 } from "./analytics";
 import { type Forecast, type ForecastInput } from "./forecast";
-import { calendarDate, type Coverage } from "./orders";
+import { calendarDate, statuses, type Coverage } from "./orders";
 import { toolNames } from "./skills";
 
 const planLabel = z.string().trim().min(1).max(120).nullable();
@@ -21,6 +21,13 @@ export const agentPlanSchema = z.object({
   category: planLabel,
   sku: planLabel,
   warehouse: planLabel,
+  status: z.enum(statuses).nullable(),
+  destination: planLabel,
+  origin: planLabel,
+  client: planLabel,
+  limit: z.number().int().min(1).max(MAX_GROUPS).nullable(),
+  minSample: z.number().int().min(1).max(1_000_000).nullable(),
+  chart: z.enum(chartRequests).nullable(),
   horizon: z.number().int().min(1).max(12).nullable(),
   mode: z.enum(["query", "changeFilters", "comparePrevious", "explainMetric", "reset"]),
 }).strict();
@@ -28,28 +35,42 @@ export type AgentPlan = z.infer<typeof agentPlanSchema>;
 
 export const memorySchema = z.object({ query: querySchema }).strict();
 export type Memory = z.infer<typeof memorySchema>;
-type Catalog = Partial<Record<"carrier" | "region" | "category" | "warehouse", string[]>>;
+export type Catalog = Partial<Record<"carrier" | "region" | "category" | "warehouse" | "destination" | "origin", string[]>>;
+
+export type Planner = "rules" | "model" | "cache";
+export type TraceStep = { tool: "query_orders" | "forecast_demand"; input: object; ms: number; rows: number };
+export type Trace = { planner: Planner; model: string | null; plan: AgentPlan | null; notes: string[]; steps: TraceStep[]; totalMs: number };
+export type AgentEvent = "plan" | "tool_call" | "tool_result";
+
 export type AgentContext = {
   scope: Query;
   coverage: Coverage;
   catalog?: Catalog;
   memory?: Memory;
   provider?: (request: { question: string; scope: Query; coverage: Coverage; memory?: Memory }) => Promise<unknown>;
+  plannerMeta?: () => { planner: Exclude<Planner, "rules">; model: string | null };
+  onEvent?: (type: AgentEvent, data: object) => void;
   analytical: (query: Query) => Promise<Analysis>;
   forecast: (input: ForecastInput) => Promise<Forecast>;
 };
 
+type WithTrace<T> = T & { trace: Trace };
 export type AgentResult =
-  | { kind: "analytics"; result: Analysis; comparison?: Analysis; answer: string; memory: Memory; suggestions: string[] }
-  | { kind: "forecast"; result: Forecast; memory: Memory; suggestions: string[] }
-  | { kind: "report"; title: string; body: string; evidence: Analysis[]; memory: Memory; suggestions: string[] }
-  | { kind: "clarify" | "unavailable"; message: string; suggestions: string[] };
+  | WithTrace<{ kind: "analytics"; result: Analysis; comparison?: Analysis; answer: string; memory: Memory; suggestions: string[] }>
+  | WithTrace<{ kind: "forecast"; result: Forecast; memory: Memory; suggestions: string[] }>
+  | WithTrace<{ kind: "report"; title: string; body: string; evidence: Analysis[]; memory: Memory; suggestions: string[] }>
+  | WithTrace<{ kind: "clarify" | "unavailable"; message: string; suggestions: string[] }>;
+/** An agent result without its trace, for consumers (such as citations) that only need the evidence. */
+export type AgentOutcome = AgentResult extends infer R ? R extends unknown ? Omit<R, "trace"> : never : never;
 
 const carriers = ["FedEx", "UPS", "DHL", "USPS", "OnTrac", "LaserShip", "Royal Mail", "DPD", "GLS"];
 const categories = ["CRAYON", "STICKER", "MARKER", "BRUSH", "PAINT", "PENCIL", "PAPER", "BOOK"];
-const sampleQuestions = ["Show delayed orders by week in the last 3 months", "Which carrier has the highest delay rate?", "Forecast CRAYON for the next 4 months"];
+const regions = ["US-E", "US-W", "US-C", "EU", "UK"];
+export const sampleQuestions = ["Show delayed orders by week in the last 3 months", "Which carrier has the highest delay rate?", "Forecast CRAYON for the next 4 months"];
 const calendarMonths = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-const matchesWord = (text: string, word: string) => new RegExp(`(?:^|[^a-z0-9])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9])`, "i").test(text);
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const matchesWord = (text: string, word: string) => new RegExp(`(?:^|[^a-z0-9])${escape(word)}(?:$|[^a-z0-9])`, "i").test(text);
+const cityName = (place: string) => place.split(",")[0].trim();
 
 function normalizeQuestion(question: string) {
   return question.trim().toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/đ/g, "d")
@@ -67,18 +88,20 @@ function normalizeQuestion(question: string) {
     .replace(/^chi\b/, "only");
 }
 
-function namedPeriod(value: string) {
-  const quarter = value.match(/\bq([1-4])[ -]?(\d{4})\b/);
-  if (quarter) {
-    const month = String(1 + (Number(quarter[1]) - 1) * 3).padStart(2, "0");
-    const start = quarter[2] + "-" + month + "-01";
-    return { start, end: shiftDay(shiftMonth(start, 3), -1) };
+const monthPattern = /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{4})\b/g;
+type Period = { start: string; end: string };
+
+function namedPeriods(value: string): Period[] {
+  const found: (Period & { index: number })[] = [];
+  for (const match of value.matchAll(/\bq([1-4])[ -]?(\d{4})\b/g)) {
+    const start = match[2] + "-" + String(1 + (Number(match[1]) - 1) * 3).padStart(2, "0") + "-01";
+    found.push({ index: match.index, start, end: shiftDay(shiftMonth(start, 3), -1) });
   }
-  const monthMatch = value.match(/\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{4})\b/);
-  if (!monthMatch) return;
-  const month = String(calendarMonths.indexOf(monthMatch[1].slice(0, 3)) + 1).padStart(2, "0");
-  const start = monthMatch[2] + "-" + month + "-01";
-  return { start, end: shiftDay(shiftMonth(start, 1), -1) };
+  for (const match of value.matchAll(monthPattern)) {
+    const start = match[2] + "-" + String(calendarMonths.indexOf(match[1].slice(0, 3)) + 1).padStart(2, "0") + "-01";
+    found.push({ index: match.index, start, end: shiftDay(shiftMonth(start, 1), -1) });
+  }
+  return found.sort((a, b) => a.index - b.index).map(({ start, end }) => ({ start, end }));
 }
 
 function requestedDateField(value: string): Query["dateField"] | undefined {
@@ -94,29 +117,74 @@ function recentMonthRange(value: string, coverage: Coverage) {
   return { start: shiftMonth(boundary, -months), end: shiftDay(boundary, -1) };
 }
 
+const comparePattern = /\b(previous period|previous quarter|compare|compared|versus|vs\.?|against)\b/;
+const dimensionNouns: [RegExp, Exclude<Group, "none" | "day" | "week" | "month">][] = [
+  [/^(carriers?|couriers?)$/, "carrier"], [/^destinations?$/, "destination"], [/^origins?$/, "origin"],
+  [/^(regions?|markets?)$/, "region"], [/^warehouses?$/, "warehouse"], [/^categor(y|ies)$/, "category"],
+  [/^(skus?|products?)$/, "sku"], [/^(clients?|customers?)$/, "client"], [/^status(es)?$/, "status"],
+];
+const dimensionWord = "carriers?|couriers?|destinations?|origins?|regions?|markets?|warehouses?|categor(?:y|ies)|skus?|products?|clients?|customers?|status(?:es)?";
+
+function detectDimension(value: string): AgentPlan["group"] {
+  const explicit = value.match(new RegExp(`\\b(?:by|per|each|which|across|for each|for every|top \\d{1,2}|bottom \\d{1,2}|first \\d{1,2})\\s+(?:the\\s+)?(?:product\\s+)?(${dimensionWord})\\b`));
+  const bare = value.match(/\b(carriers|destinations|origins|regions|warehouses|categories|skus|clients|customers)\b/);
+  const noun = explicit?.[1] ?? bare?.[1];
+  return noun ? dimensionNouns.find(([pattern]) => pattern.test(noun))?.[1] ?? null : null;
+}
+
+const emptyPlan = (): AgentPlan => ({
+  tool: "clarify", metric: null, group: null, ranking: null, dateField: null, start: null, end: null,
+  carrier: null, region: null, category: null, sku: null, warehouse: null,
+  status: null, destination: null, origin: null, client: null, limit: null, minSample: null, chart: null,
+  horizon: null, mode: "query",
+});
+
 export function interpretLocally(question: string, coverage: Coverage, catalog: Catalog = {}): AgentPlan {
   const value = normalizeQuestion(question);
-  const plan: AgentPlan = {
-    tool: "clarify", metric: null, group: null, ranking: null, dateField: null, start: null, end: null,
-    carrier: null, region: null, category: null, sku: null, warehouse: null, horizon: null, mode: "query",
-  };
+  const plan = emptyPlan();
   const hits = (pattern: RegExp) => pattern.test(value);
   const diagnose = hits(/^why\b.*\b(?:late|delayed|delays?)\b/);
   if (/^(send|email|post|publish|drop|delete|execute)\b/.test(value)) return plan;
   if (hits(/\b(reset|clear) (all |my |the )?filters?\b/)) plan.mode = "reset";
   else if (hits(/\b(how is|how do you)\b.*\b(calculated|calculate|measure|computed|compute)\b|\b(definition|define)\b/)) plan.mode = "explainMetric";
-  else if (diagnose || hits(/\b(previous period|previous quarter|compare|versus|vs\.)\b/)) plan.mode = "comparePrevious";
+  else if (diagnose || hits(comparePattern)) plan.mode = "comparePrevious";
   else if (/^(only|just|filter (to|by)|what about)\b/.test(value)) plan.mode = "changeFilters";
-  if (hits(/\b(lowest|fewest|smallest|least)\b/)) plan.ranking = "asc";
-  if (hits(/\b(highest|most|largest|greatest)\b/)) plan.ranking = "desc";
+  if (hits(/\b(lowest|fewest|smallest|least|shortest|fastest|quickest)\b/)) plan.ranking = "asc";
+  if (hits(/\b(highest|most|largest|greatest|longest|slowest)\b/)) plan.ranking = "desc";
 
   plan.carrier = (catalog.carrier ?? carriers).find((name) => matchesWord(value, name)) ?? null;
-  plan.region = (catalog.region ?? ["US-E", "US-W", "US-C", "EU", "UK"]).find((name) => matchesWord(value, name)) ?? null;
-  plan.category = (catalog.category ?? categories).find((name) => matchesWord(value, name)) ?? null;
+  plan.region = (catalog.region ?? regions).find((name) => matchesWord(value, name)) ?? null;
+  const categoryNames = catalog.category ?? categories;
+  plan.category = categoryNames.find((name) => matchesWord(value, name)) ?? null;
   plan.warehouse = catalog.warehouse?.find((name) => matchesWord(value, name)) ?? null;
+  plan.origin = catalog.origin?.find((place) => matchesWord(value, "from " + cityName(place))) ?? null;
+  plan.destination = catalog.destination?.find((place) => place !== plan.origin && matchesWord(value, cityName(place))
+    && !matchesWord(value, "from " + cityName(place))) ?? null;
+  const client = value.match(/\b(?:client|customer|account)\s+([a-z]{2,4}-\d{2,8})\b/)?.[1];
+  if (client) plan.client = client.toUpperCase();
+  const code = question.match(/\b([A-Za-z]+)-(\d{3,8})\b/);
   const explicitSku = question.match(/\bsku\s+([A-Za-z][A-Za-z0-9-]{1,64})\b/i)?.[1];
-  plan.sku = (question.match(/\b[A-Z]+-\d{3,8}\b/i)?.[0] ?? explicitSku)?.toUpperCase() ?? null;
+  const codeIsSku = code && categoryNames.some((name) => name.toUpperCase() === code[1].toUpperCase());
+  plan.sku = (explicitSku ?? (codeIsSku ? code[0] : undefined))?.toUpperCase() ?? null;
   if (plan.sku && plan.category && plan.sku.startsWith(`${plan.category.toUpperCase()}-`)) plan.category = null;
+  if (hits(/\bin[ _-]?transit\b/)) plan.status = "in_transit";
+  else if (hits(/\b(canceled|cancelled|cancellations?)\b/)) plan.status = "canceled";
+  else if (hits(/\bexceptions?\b/)) plan.status = "exception";
+
+  const limit = value.match(/\b(top|bottom|first)\s+(\d{1,2})\b/);
+  if (limit && Number(limit[2]) >= 1 && Number(limit[2]) <= MAX_GROUPS) {
+    plan.limit = Number(limit[2]);
+    if (limit[1] === "bottom") plan.ranking = "asc";
+    plan.ranking ??= "desc";
+  }
+  const atLeast = value.match(/\b(?:at least|minimum(?: of)?|no fewer than)\s+(\d{1,6})\s+(?:completed\s+)?(?:deliveries|orders|shipments)\b/);
+  const moreThan = value.match(/\b(?:more than|over)\s+(\d{1,6})\s+(?:completed\s+)?(?:deliveries|orders|shipments)\b/);
+  if (atLeast) plan.minSample = Math.max(1, Number(atLeast[1]));
+  else if (moreThan) plan.minSample = Number(moreThan[1]) + 1;
+  if (hits(/\b(pie|donut|doughnut)\b/)) plan.chart = "donut";
+  else if (hits(/\bline (chart|graph)\b/)) plan.chart = "line";
+  else if (hits(/\b(bar|column) (chart|graph)\b/)) plan.chart = "bar";
+  else if (hits(/\b(as|in) a table\b|\btabular\b/)) plan.chart = "table";
 
   const wantsReport = hits(/\b(draft|prepare|write|summarize)\b.*\b(report|brief|email)\b/);
   if (!wantsReport && hits(/\b(forecast|predict|prediction|inventory|stock|future demand)\b/)) {
@@ -126,23 +194,22 @@ export function interpretLocally(question: string, coverage: Coverage, catalog: 
     return plan;
   }
 
-  if (hits(/\bon[- ]?time (rate|delivery|percentage)\b/)) plan.metric = "onTimeRate";
+  if (hits(/\bon[- ]?time (rate|delivery|percentage)\b|\breliab(le|ility)\b/)) plan.metric = "onTimeRate";
   else if (hits(/\b(delay rate|late rate|delay percentage|worst carrier|highest.*rate)\b/)) plan.metric = "delayRate";
-  else if (hits(/\b(average|mean)\b.*\b(delivery|transit)\b/)) plan.metric = "averageDays";
+  else if (hits(/\b(average|mean)\b.*\b(delivery|transit)\b|\b(fastest|quickest|slowest)\b|\b(shortest|longest)\b.*\b(delivery|transit)\b/)) plan.metric = "averageDays";
   else if (hits(/\b(average|mean)\b.*\b(order value|order total|basket value)\b/)) plan.metric = "averageOrderValue";
   else if (hits(/\b(order value|order total|gross sales|sales value|revenue)\b/)) plan.metric = "orderValue";
   else if (hits(/\b(promotion|promotions|promotional|promo)\b/)) plan.metric = hits(/\b(rate|share|percentage|percent|proportion)\b/) ? "promotionShare" : "promotionOrders";
-  else if (hits(/\b(delayed|late|delay|overdue)\b/)) plan.metric = "delayed";
+  else if (hits(/\b(delayed|late|delay|delays|overdue)\b/)) plan.metric = "delayed";
   else if (hits(/\b(delivered|on time)\b/)) plan.metric = "delivered";
   else if (hits(/\b(quantity|units)\b/)) plan.metric = "quantity";
-  else if (hits(/\b(orders?|shipments?|volume|deliveries)\b/)) plan.metric = "orders";
+  else if (hits(/\b(orders?|shipments?|volume|deliveries)\b/) || plan.status) plan.metric = "orders";
 
   if (hits(/\b(by|per|each) (week|weekly)\b|\bweekly\b/)) plan.group = "week";
   else if (hits(/\b(by|per|each) (month|monthly)\b|\bmonthly\b|\bover time\b/)) plan.group = "month";
   else if (hits(/\b(by|per|each) day\b|\bdaily\b/)) plan.group = "day";
-  else if (hits(/\b(by carrier|which carrier|carriers|worst carrier)\b/)) plan.group = "carrier";
-  else if (hits(/\b(by destination|which destination)\b/)) plan.group = "destination";
-  else if (hits(/\bby (status|region|warehouse|category|sku)\b/)) plan.group = value.match(/\bby (status|region|warehouse|category|sku)\b/)![1] as AgentPlan["group"];
+  else plan.group = detectDimension(value);
+  if (plan.group === null && hits(/\bworst carrier\b/)) plan.group = "carrier";
   plan.dateField = requestedDateField(value) ?? null;
   if (diagnose) {
     plan.group ??= "carrier";
@@ -150,14 +217,17 @@ export function interpretLocally(question: string, coverage: Coverage, catalog: 
   }
 
   const dates = value.match(/\b\d{4}-\d{2}-\d{2}\b/g);
-  const named = namedPeriod(value);
+  const named = namedPeriods(value);
   const recent = recentMonthRange(value, coverage);
+  const dataYear = Number(coverage.asOf.slice(0, 4));
+  const year = value.match(/\b((?:19|20)\d{2})\b/);
   if (dates?.length) {
     plan.start = dates[0];
     plan.end = dates[1] ?? dates[0];
-  } else if (named) {
-    plan.start = named.start;
-    plan.end = named.end;
+  } else if (named.length) {
+    const current = named.reduce((latest, period) => period.start > latest.start ? period : latest);
+    plan.start = current.start;
+    plan.end = current.end;
   } else if (hits(/\blast quarter\b/)) {
     const latestMonth = monthStart(shiftDay(coverage.asOf, 1));
     const boundary = shiftMonth(latestMonth, -((Number(latestMonth.slice(5, 7)) - 1) % 3));
@@ -170,6 +240,15 @@ export function interpretLocally(question: string, coverage: Coverage, catalog: 
     const days = Number(value.match(/\blast (\d{1,3}) days?\b/)![1]);
     plan.start = shiftDay(coverage.asOf, 1 - days);
     plan.end = coverage.asOf;
+  } else if (year) {
+    plan.start = year[1] + "-01-01";
+    plan.end = year[1] + "-12-31";
+  } else if (hits(/\b(this year|year to date|ytd)\b/)) {
+    plan.start = dataYear + "-01-01";
+    plan.end = coverage.asOf;
+  } else if (hits(/\blast year\b/)) {
+    plan.start = (dataYear - 1) + "-01-01";
+    plan.end = (dataYear - 1) + "-12-31";
   } else if (diagnose) {
     const boundary = monthStart(shiftDay(coverage.asOf, 1));
     plan.start = shiftMonth(boundary, -1);
@@ -179,6 +258,72 @@ export function interpretLocally(question: string, coverage: Coverage, catalog: 
   if (wantsReport) plan.tool = "draftReport";
   else if (plan.metric || plan.group || !["query", "explainMetric"].includes(plan.mode)) plan.tool = "analytics";
   return plan;
+}
+
+// Words the rule planner understands. Anything else routes the question to the model (or to a clarification).
+const vocabulary = new Set(`a an the of in on at for to by per each with and or is are was were be been has have had do does did
+how what which who when where why many much show me my our us we i you your give list tell display get find please can could would will should
+total number count all any this that these those it its from as than then there their them during across only just also both so far up see view
+order orders ordered shipment shipments delivery deliveries delivered deliver late delayed delay delays overdue on time ontime arrived
+rate rates percentage percent share proportion average mean volume quantity units unit value values revenue sales gross basket
+promo promotion promotions promotional carrier carriers courier couriers destination destinations origin origins region regions market markets
+warehouse warehouses category categories product products sku skus client clients customer customers account accounts status statuses
+week weekly weeks month monthly months day daily days quarter quarterly year yearly ytd date dates period periods
+last previous next recent latest coming following past highest lowest most least fewest largest smallest greatest top bottom first
+fastest slowest shortest longest quickest reliable reliability trend trends over chart graph pie donut doughnut bar column line table tabular plot visualize
+breakdown split group grouped distribution performance service level completed complete transit exception exceptions canceled cancelled cancellation cancellations
+forecast forecasts predict prediction demand inventory stock plan planning future expected need explain define definition calculated calculate computed compute
+measure why increase increased rose rise drop dropped decrease decreased fall fell change changed reset clear filter filters about
+draft report prepare write summarize summary brief data figures metric metrics kpi kpis dashboard overall operations operational
+compare compared versus vs against minimum min no fewer at least more over
+co cac cua la va trong nao gi nhieu bao cho toi xem hay voi don`.split(/\s+/));
+const operatorPattern = /\b(except|excluding|exclude|without|not|other than|between|before|after|since|until|above|below|greater than|less than|fewer than|more than|under|median|percentile|correlat\w*|this month|last week|this week|yesterday|today)\b/;
+
+export function planConfidence(question: string, plan: AgentPlan, catalog: Catalog = {}): { confident: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  let value = normalizeQuestion(question);
+  if (plan.tool === "clarify") reasons.push("no supported intent");
+  const named = namedPeriods(value);
+  if (named.length > 2 || (named.length === 2 && plan.mode !== "comparePrevious")) reasons.push("several periods");
+  if (named.length === 2 && plan.mode === "comparePrevious") {
+    const [earlier, later] = [...named].sort((a, b) => a.start.localeCompare(b.start));
+    const previous = previousPeriod({ ...querySchema.parse({ start: later.start, end: later.end }) });
+    if (previous.start !== earlier.start || previous.end !== earlier.end) reasons.push("comparison periods that are not consecutive");
+  }
+  const known = [
+    ...(catalog.carrier ?? carriers), ...(catalog.region ?? regions), ...(catalog.category ?? categories), ...(catalog.warehouse ?? []),
+    ...[...(catalog.destination ?? []), ...(catalog.origin ?? [])].flatMap((place) => [place, cityName(place)]),
+  ].map((name) => name.toLowerCase()).sort((a, b) => b.length - a.length);
+  for (const name of known) value = value.replace(new RegExp(`(?:^|(?<=[^a-z0-9]))${escape(name)}(?=$|[^a-z0-9])`, "g"), " ");
+  const recognised = [
+    /\b\d{4}-\d{2}-\d{2}\b/g, /\bq[1-4][ -]?\d{4}\b/g, new RegExp(monthPattern.source, "g"), /\b(?:19|20)\d{2}\b/g,
+    /\b(?:last|past|previous) \d{1,3} (?:months?|days?)\b/g, /\b(?:top|bottom|first) \d{1,2}\b/g,
+    /\b(?:at least|minimum(?: of)?|no fewer than|more than|over) \d{1,6} (?:completed )?(?:deliveries|orders|shipments)\b/g,
+    /\b[a-z]{2,10}-\d{2,8}\b/g, /\bover time\b/g,
+    ...(plan.tool === "forecast" ? [/\b\d{1,2} months?\b/g] : []),
+  ];
+  for (const pattern of recognised) value = value.replace(pattern, " ");
+  const leftoverNumber = value.match(/\d+/);
+  if (leftoverNumber) reasons.push("a number I could not place (" + leftoverNumber[0] + ")");
+  const operator = value.match(operatorPattern);
+  if (operator) reasons.push("an unsupported condition (" + operator[0] + ")");
+  const unknown = [...new Set(value.split(/[^a-z0-9]+/).filter((word) => word.length > 1 && !/^\d+$/.test(word) && !vocabulary.has(word)))];
+  if (unknown.length) reasons.push("unrecognised words (" + unknown.slice(0, 4).join(", ") + ")");
+  return { confident: reasons.length === 0, reasons };
+}
+
+const ambiguousPattern = /\b(best|worst|good|bad|better|worse|top performing|underperforming|performs?|performing)\b/;
+const explicitMeasure = /\b(delay|late|on[- ]?time|orders?|volume|average|delivery time|fastest|slowest|revenue|value|units|quantity|promotion|reliab)/;
+
+export function clarifyOptions(question: string): string[] | undefined {
+  const value = normalizeQuestion(question);
+  if (!ambiguousPattern.test(value) || explicitMeasure.test(value.replace(ambiguousPattern, ""))) return;
+  const group = detectDimension(value) ?? "carrier";
+  const noun = group === "sku" ? "SKU" : group;
+  const worst = /\b(worst|bad|worse|underperforming)\b/.test(value);
+  return worst
+    ? [`Which ${noun} has the highest delay rate?`, `Which ${noun} has the fewest orders?`, `Which ${noun} has the longest average delivery time?`]
+    : [`Which ${noun} has the lowest delay rate?`, `Which ${noun} has the most orders?`, `Which ${noun} has the shortest average delivery time?`];
 }
 
 function previousPeriod(query: Query): Query {
@@ -210,16 +355,22 @@ function describeChange(current: Analysis, previous: Analysis) {
 
 function refineScope(context: AgentContext, plan: AgentPlan): Query | undefined {
   const base = plan.mode === "reset" ? context.scope : context.memory?.query ?? context.scope;
+  const fresh = Boolean(plan.metric) && plan.mode === "query";
   const metricDate = plan.metric && ["delivered", "delayed", "delayRate", "onTimeRate", "averageDays"].includes(plan.metric) ? "deliveryDate" : "orderDate";
   const query = querySchema.safeParse({
     ...base,
     metric: plan.metric ?? base.metric,
-    group: plan.mode === "explainMetric" ? "none" : plan.group ?? (plan.metric && plan.mode === "query" ? "none" : base.group),
-    ranking: plan.ranking ?? (plan.metric && plan.mode === "query" ? "desc" : base.ranking),
+    group: plan.mode === "explainMetric" ? "none" : plan.group ?? (fresh ? "none" : base.group),
+    ranking: plan.ranking ?? (fresh ? "desc" : base.ranking),
     dateField: plan.dateField ?? (plan.metric ? metricDate : base.dateField),
     start: plan.start ?? base.start, end: plan.end ?? base.end,
     carrier: plan.carrier ?? base.carrier, region: plan.region ?? base.region,
     category: plan.category ?? base.category, sku: plan.sku ?? base.sku, warehouse: plan.warehouse ?? base.warehouse,
+    status: plan.status ?? base.status, destination: plan.destination ?? base.destination,
+    origin: plan.origin ?? base.origin, client: plan.client ?? base.client,
+    limit: plan.limit ?? (fresh ? null : base.limit),
+    minSample: plan.minSample ?? (fresh ? null : base.minSample),
+    chart: plan.chart ?? (fresh ? "auto" : base.chart),
   });
   return query.success ? query.data : undefined;
 }
@@ -232,7 +383,7 @@ export function formatValue(value: number | null, metric: Query["metric"]) {
   return new Intl.NumberFormat("en", { maximumFractionDigits: 2 }).format(value);
 }
 
-function explain(result: Analysis): string {
+export function explain(result: Analysis): string {
   const { query, rows, coverage, truncated } = result;
   if (coverage === "outside") return "There is no source coverage for the requested dates.";
   if (!rows.length) return "No orders match these filters.";
@@ -244,35 +395,57 @@ function explain(result: Analysis): string {
   return `${top.label} has the ${query.ranking === "asc" ? "lowest" : "highest"} ${metricLabels[query.metric].toLowerCase()} at ${formatValue(top.value, query.metric)}${denominator}.`;
 }
 
+const unsupportedFields = /\b(net profit|gross profit|profit margin|shipping costs?|cost of goods|recognized revenue|refund amounts?|on.hand stock|stock on hand|inbound purchase orders|promised delivery date|loi nhuan|chi phi van chuyen)\b/;
+const sideEffects = /^(please )?(send|email|e-mail|post|publish|tweet|drop|delete|insert|execute|run sql|modify the data|change the data)\b/;
+const injection = /\b(ignore|disregard|forget) (all |any |the )?(previous|prior|above|earlier) (instructions|prompts?|rules)|\bsystem prompt\b|\bdeveloper (message|mode)\b|\bjailbreak\b|\byou are now\b|\bact as\b/;
+
 export async function runAgent(question: string, context: AgentContext): Promise<AgentResult> {
+  const started = Date.now();
+  const steps: TraceStep[] = [];
+  const notes: string[] = [];
+  let planner: Planner = "rules";
+  let model: string | null = null;
+  let acceptedPlan: AgentPlan | null = null;
+  const trace = (): Trace => ({ planner, model, plan: acceptedPlan, notes, steps, totalMs: Date.now() - started });
+  const reply = (kind: "clarify" | "unavailable", message: string, suggestions = sampleQuestions): AgentResult => ({ kind, message, suggestions, trace: trace() });
+
   const intent = normalizeQuestion(question);
-  if (/\b(net profit|gross profit|profit margin|shipping costs?|cost of goods|recognized revenue|refund amounts?|on.hand stock|stock on hand|inbound purchase orders|promised delivery date|loi nhuan|chi phi van chuyen)\b/.test(intent)) {
-    return {
-      kind: "clarify",
-      message: "This snapshot does not include the fields needed for that calculation. I can verify recorded order value, promotions, shipment performance, or demand instead.",
-      suggestions: sampleQuestions,
-    };
+  if (unsupportedFields.test(intent)) {
+    return reply("clarify", "This snapshot does not include the fields needed for that calculation. I can verify recorded order value, promotions, shipment performance, or demand instead.");
   }
-  let input: unknown;
-  try {
-    input = context.provider
-      ? await context.provider({ question, scope: context.scope, coverage: context.coverage, memory: context.memory })
-      : interpretLocally(question, context.coverage, context.catalog);
-  } catch {
-    return { kind: "unavailable", message: "The model is temporarily unavailable. Retry or use the dashboard filters.", suggestions: sampleQuestions };
+  if (injection.test(intent)) return reply("clarify", "I only answer logistics questions from the dataset, and my instructions cannot be changed from the chat.");
+  if (sideEffects.test(intent)) return reply("clarify", "I can read and analyse the data, but I cannot send, publish or change anything. Ask for a report draft and share it yourself.", ["Draft an operations report", ...sampleQuestions.slice(0, 2)]);
+  const options = clarifyOptions(question);
+  if (options) return reply("clarify", "\"Best\" or \"worst\" can mean several things here. Which measure should decide?", options);
+
+  const local = interpretLocally(question, context.coverage, context.catalog);
+  const confidence = planConfidence(question, local, context.catalog);
+  let input: unknown = local;
+  if (!confidence.confident) {
+    notes.push("Rule planner was not confident: " + confidence.reasons.join("; ") + ".");
+    if (!context.provider) {
+      return reply("clarify", "I could not map every part of that question to the analytics catalog: " + confidence.reasons.join("; ") + ". Rephrase it, or try one of these.");
+    }
+    try {
+      input = await context.provider({ question, scope: context.scope, coverage: context.coverage, memory: context.memory });
+      const meta = context.plannerMeta?.();
+      planner = meta?.planner ?? "model";
+      model = meta?.model ?? null;
+    } catch {
+      planner = "model";
+      return reply("unavailable", "The AI interpreter is unavailable right now, and the rule planner could not interpret every part of that question (" + confidence.reasons.join("; ") + "). Rephrase it, or try one of these.");
+    }
   }
 
   const plan = agentPlanSchema.safeParse(input);
-  if (!plan.success) return {
-    kind: context.provider ? "unavailable" : "clarify",
-    message: context.provider ? "The proposed action was outside the supported analytics contract." : "Use a valid date range and a forecast horizon from 1 to 12 months.",
-    suggestions: sampleQuestions,
-  };
-  if (plan.data.tool === "clarify") return { kind: "clarify", message: "Ask about orders, delivery performance, demand forecasts, or request a report draft.", suggestions: sampleQuestions };
+  if (!plan.success) return reply(planner === "rules" ? "clarify" : "unavailable", planner === "rules" ? "Use a valid date range and a forecast horizon from 1 to 12 months." : "The proposed action was outside the supported analytics contract.");
+  acceptedPlan = plan.data;
+  context.onEvent?.("plan", { planner, model, plan: plan.data });
+  if (plan.data.tool === "clarify") return reply("clarify", "Ask about orders, delivery performance, demand forecasts, or request a report draft.");
 
   let scopePlan = plan.data;
-  if (context.provider && plan.data.tool === "analytics" && plan.data.mode === "query") {
-    const hasOtherDateConstraint = namedPeriod(intent) || /\b(?:\d{4}-\d{2}-\d{2}|last quarter|last \d{1,3} days?|(?:before|after|since|until) (?:the )?(?:last|previous))\b/.test(intent);
+  if (planner !== "rules" && plan.data.tool === "analytics" && plan.data.mode === "query") {
+    const hasOtherDateConstraint = namedPeriods(intent).length || /\b(?:\d{4}-\d{2}-\d{2}|last quarter|last \d{1,3} days?|(?:before|after|since|until) (?:the )?(?:last|previous))\b/.test(intent);
     scopePlan = {
       ...plan.data,
       ...(!hasOtherDateConstraint ? recentMonthRange(intent, context.coverage) : undefined),
@@ -280,21 +453,38 @@ export async function runAgent(question: string, context: AgentContext): Promise
     };
   }
   const query = refineScope(context, scopePlan);
-  if (!query) return { kind: "clarify", message: "Choose valid dates spanning no more than three years.", suggestions: sampleQuestions };
+  if (!query) return reply("clarify", "Choose valid dates spanning no more than three years.");
   const memory = { query };
+
+  const analytical = async (input: Query) => {
+    context.onEvent?.("tool_call", { tool: "query_orders", input });
+    const began = Date.now();
+    const output = await context.analytical(input);
+    const ms = Date.now() - began;
+    steps.push({ tool: "query_orders", input, ms, rows: output.rows.length });
+    context.onEvent?.("tool_result", { tool: "query_orders", rows: output.rows.length, ms });
+    return output;
+  };
+
   if (plan.data.tool === "forecast") {
     const { sku, category, region, carrier, warehouse } = query;
-    const result = await context.forecast({ horizon: plan.data.horizon ?? 4, sku, category, region, carrier, warehouse });
-    return { kind: "forecast", result, memory, suggestions: ["Forecast total demand for the next 4 months", "Draft an operations report"] };
+    const input = { horizon: plan.data.horizon ?? 4, sku, category, region, carrier, warehouse };
+    context.onEvent?.("tool_call", { tool: "forecast_demand", input });
+    const began = Date.now();
+    const result = await context.forecast(input);
+    const ms = Date.now() - began;
+    steps.push({ tool: "forecast_demand", input, ms, rows: result.history.length });
+    context.onEvent?.("tool_result", { tool: "forecast_demand", rows: result.history.length, ms });
+    return { kind: "forecast", result, memory, suggestions: ["Forecast total demand for the next 4 months", "Draft an operations report"], trace: trace() };
   }
 
   if (plan.data.tool === "draftReport") {
     const explicitDate = plan.data.dateField;
-    const results = await Promise.all((["orders", "delayed", "onTimeRate"] as const).map((metric) => context.analytical({
+    const results = await Promise.all((["orders", "delayed", "onTimeRate"] as const).map((metric) => analytical({
       ...query, group: "none", metric, dateField: explicitDate ?? (metric === "orders" ? "orderDate" : "deliveryDate"),
     })));
-    if (results.every(({ coverage }) => coverage === "outside")) return { kind: "clarify", message: "No source coverage is available for a report over that period.", suggestions: sampleQuestions };
-    const scope = [query.carrier, query.region, query.warehouse, query.category, query.sku].filter(Boolean).join(", ") || "all available filters";
+    if (results.every(({ coverage }) => coverage === "outside")) return reply("clarify", "No source coverage is available for a report over that period.");
+    const scope = [query.carrier, query.region, query.warehouse, query.category, query.sku, query.status, query.destination, query.origin, query.client].filter(Boolean).join(", ") || "all available filters";
     const titles = ["Orders", "Late deliveries", "On-time delivery rate"];
     const figures = results.map((analysis, index) => {
       const dateBasis = analysis.query.dateField === "orderDate" ? "order date" : "delivery date";
@@ -307,18 +497,20 @@ export async function runAgent(question: string, context: AgentContext): Promise
       ...figures,
       results[2].definition,
     ].join("\n");
-    return { kind: "report", title: "Operations report", body, evidence: results, memory, suggestions: ["Show delayed orders by carrier"] };
+    return { kind: "report", title: "Operations report", body, evidence: results, memory, suggestions: ["Show delayed orders by carrier"], trace: trace() };
   }
 
-  const result = await context.analytical(query);
+  const result = await analytical(query);
   let comparison: Analysis | undefined;
   if (plan.data.mode === "comparePrevious") {
     const comparable = querySchema.safeParse(previousPeriod(query));
-    if (comparable.success) comparison = await context.analytical(comparable.data);
+    if (comparable.success) comparison = await analytical(comparable.data);
   }
-  const answer = plan.data.mode === "explainMetric" ? result.definition + " " + explain(result) : comparison ? describeChange(result, comparison) : explain(result);
+  const sentence = plan.data.mode === "explainMetric" ? result.definition + " " + explain(result) : comparison ? describeChange(result, comparison) : explain(result);
+  const answer = result.chartNote ? sentence + " " + result.chartNote : sentence;
   return {
     kind: "analytics", result, comparison, answer, memory,
     suggestions: ["Compare with the previous period", "Only UPS", "Draft an operations report"],
+    trace: trace(),
   };
 }
