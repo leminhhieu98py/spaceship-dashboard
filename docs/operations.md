@@ -11,7 +11,8 @@ Local values go into ignored `.env.local`. Keep Development, Preview and Product
 | `AI_PROVIDER` | Config | Optional. Use `groq`, `gemini`, `openai`, or `demo`. Automatic selection prefers Groq when a key is available. |
 | `SESSION_SIGNING_SECRET` | Secret | At least 32 cryptographically random bytes. Generate in a password manager or with `openssl rand -hex 32`. |
 | `GROQ_API_KEY` | Secret | Project key created in GroqCloud. Keep it on the server and configure project spending limits for paid use. |
-| `GROQ_MODEL` | Config | Optional. Defaults to `openai/gpt-oss-120b`. A replacement must support strict structured outputs and low reasoning effort. |
+| `GROQ_MODEL` | Config | Optional. Defaults to `openai/gpt-oss-20b`. A replacement must support strict structured outputs and low reasoning effort. |
+| `GROQ_FALLBACK_MODEL` | Config | Optional. Defaults to `openai/gpt-oss-120b`, tried only when the first model returns an invalid plan. Set `none` to disable. |
 | `GEMINI_API_KEY` | Secret | Project key created in Google AI Studio. Limit it to Gemini API access. |
 | `GEMINI_MODEL` | Config | Optional. Defaults to `gemini-3.1-flash-lite`. |
 | `OPENAI_API_KEY` | Secret | Dedicated OpenAI Project key for this application. Set provider budget and rate limits. |
