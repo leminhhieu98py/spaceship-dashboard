@@ -14,7 +14,15 @@ export type MonthValue = { month: string; units: number };
 
 export const MIN_COMPLETE_MONTHS = 9;
 export const MIN_ACTIVE_MONTHS = 6;
-export const methodLabels: Record<ModelMethod, string> = { naive: "Last observed month", movingAverage: "Moving average", linear: "Linear trend" };
+export const methodLabels: Record<ModelMethod, string> = {
+  naive: "Last observed month", movingAverage: "Moving average", linear: "Linear trend",
+  exponential: "Exponential smoothing", holt: "Holt linear trend",
+};
+export type ForecastValue = MonthValue & { low: number; high: number };
+/** z for a two-sided 80% interval and for a one-sided 95% service level. */
+export const INTERVAL_Z = 1.2816;
+export const SERVICE_LEVEL = 0.95;
+export const SERVICE_Z = 1.6449;
 
 export type Forecast = {
   kind: "forecast";
@@ -22,9 +30,12 @@ export type Forecast = {
   method: ModelMethod;
   window: number | null;
   history: MonthValue[];
-  values: MonthValue[];
+  values: ForecastValue[];
   scores: ModelScore[];
   planningUnits: number;
+  safetyStock: number;
+  serviceLevel: number;
+  recommendedUnits: number;
   note: string;
 } | {
   kind: "insufficient";
@@ -61,11 +72,19 @@ export function summarizeForecast(
   fit: ReturnType<typeof fitSeries>,
 ): Forecast {
   const lastMonth = history.at(-1)!.month;
-  const values = fit.projected.map((units, index) => ({ month: shiftMonth(`${lastMonth}-01`, index + 1).slice(0, 7), units }));
+  const round = (value: number) => Math.round(value * 100) / 100;
+  // Backtest RMSE approximates one-period error; uncertainty grows with the square root of the horizon step.
+  const sigma = fit.best.rmse;
+  const values = fit.projected.map((units, index) => {
+    const spread = INTERVAL_Z * sigma * Math.sqrt(index + 1);
+    return { month: shiftMonth(`${lastMonth}-01`, index + 1).slice(0, 7), units, low: round(Math.max(0, units - spread)), high: round(units + spread) };
+  });
+  const planningUnits = Math.ceil(values.reduce((total, point) => total + point.units, 0));
+  const safetyStock = Math.ceil(SERVICE_Z * sigma * Math.sqrt(values.length));
   return {
     kind: "forecast", input, method: fit.best.method, window: fit.best.window, history, values, scores: fit.scores,
-    planningUnits: Math.ceil(values.reduce((total, point) => total + point.units, 0)),
-    note: "Planning units cover predicted demand over this horizon. Replenishment requires on-hand stock, inbound quantities, lead time, and a service target.",
+    planningUnits, safetyStock, serviceLevel: SERVICE_LEVEL, recommendedUnits: planningUnits + safetyStock,
+    note: `Plan ${planningUnits + safetyStock} units: ${planningUnits} forecast demand plus ${safetyStock} safety stock for a ${SERVICE_LEVEL * 100}% service level, sized from the model's backtest error. Subtract on-hand and inbound stock, and cover supplier lead time, before ordering.`,
   };
 }
 

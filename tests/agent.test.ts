@@ -413,3 +413,35 @@ test("time-grouped comparisons report totals only, with a caveat for small count
   assert.doesNotMatch(result.answer, /largest/);
   assert.match(result.answer, /small counts/i);
 });
+
+test("forecast scores exponential smoothing and Holt alongside the baselines", () => {
+  const { orders, coverage } = dataset();
+  const forecast = fitForecast(orders, { horizon: 4, sku: null, category: "CRAYON" }, coverage);
+  assert.equal(forecast.kind, "forecast");
+  if (forecast.kind !== "forecast") return;
+  const methods = forecast.scores.map(({ method }) => method);
+  for (const method of ["naive", "movingAverage", "linear", "exponential", "holt"]) assert.ok(methods.includes(method as never), method);
+  const exponential = forecast.scores.find(({ method }) => method === "exponential")!;
+  assert.ok(exponential.alpha! > 0 && exponential.alpha! < 1);
+  assert.ok(forecast.scores.every(({ rmse, mae }) => rmse >= mae));
+});
+
+test("forecast returns an 80% interval and a safety stock at a 95% service level", () => {
+  const { orders, coverage } = dataset();
+  const forecast = fitForecast(orders, { horizon: 4, sku: null, category: "CRAYON" }, coverage);
+  assert.equal(forecast.kind, "forecast");
+  if (forecast.kind !== "forecast") return;
+  assert.ok(forecast.values.every(({ units, low, high }) => low <= units && units <= high && low >= 0));
+  assert.ok(forecast.values[3].high - forecast.values[3].low > forecast.values[0].high - forecast.values[0].low);
+  assert.equal(forecast.serviceLevel, 0.95);
+  assert.ok(forecast.safetyStock > 0);
+  assert.equal(forecast.recommendedUnits, forecast.planningUnits + forecast.safetyStock);
+});
+
+test("a sparse SKU forecast suggests its product category", async () => {
+  const result = await runAgent("Predict demand for SKU CRAYON-0008 for the next 4 months", context());
+  assert.equal(result.kind, "forecast");
+  if (result.kind !== "forecast") return;
+  assert.equal(result.result.kind, "insufficient");
+  assert.equal(result.suggestions[0], "Forecast CRAYON for the next 4 months");
+});

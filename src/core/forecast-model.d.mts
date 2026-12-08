@@ -1,8 +1,11 @@
-export type ModelMethod = "naive" | "movingAverage" | "linear";
+export type ModelMethod = "naive" | "movingAverage" | "linear" | "exponential" | "holt";
 export type ModelScore = {
   method: ModelMethod;
   window: number | null;
+  alpha: number | null;
+  beta: number | null;
   mae: number;
+  rmse: number;
   folds: number;
   comparisons: number;
 };

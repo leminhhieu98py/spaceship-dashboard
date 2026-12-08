@@ -66,12 +66,12 @@ export function Composition({ rows }: { rows: QueryRow[] }) {
 export function DemandChart({ forecast }: { forecast: Extract<Forecast, { kind: "forecast" }> }) {
   const last = forecast.history.at(-1)?.month;
   const rows = [
-    ...forecast.history.map(({ month, units }) => ({ month: displayLabel(month) + " " + month.slice(2, 4), actual: units, projected: month === last ? units : null })),
-    ...forecast.values.map(({ month, units }) => ({ month: displayLabel(month) + " " + month.slice(2, 4), actual: null, projected: units })),
+    ...forecast.history.map(({ month, units }) => ({ month: displayLabel(month) + " " + month.slice(2, 4), actual: units, projected: month === last ? units : null, range: month === last ? [units, units] : null })),
+    ...forecast.values.map(({ month, units, low, high }) => ({ month: displayLabel(month) + " " + month.slice(2, 4), actual: null, projected: units, range: [low, high] })),
   ];
   return <>
     <div className="demand-legend" aria-label="Demand series">
-      <span className="chart-key"><i /> Historical</span><span className="chart-key"><i /> Forecast</span>
+      <span className="chart-key"><i /> Historical</span><span className="chart-key"><i /> Forecast</span><span className="chart-key chart-key--band"><i /> 80% range</span>
     </div>
     <div className="chart chart--forecast" role="img" aria-label="Historical and forecast demand in units by month">
     <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 600, height: 266 }}>
@@ -79,6 +79,7 @@ export function DemandChart({ forecast }: { forecast: Extract<Forecast, { kind: 
         <CartesianGrid vertical={false} stroke="var(--chart-grid)" strokeDasharray="3 4" />
         <XAxis dataKey="month" tick={axis} tickLine={false} axisLine={false} minTickGap={28} tickMargin={10} />
         <YAxis tick={axis} tickLine={false} axisLine={false} width={36} />
+        <Area dataKey="range" name="80% range" stroke="none" fill="var(--chart-violet)" fillOpacity={0.14} isAnimationActive={false} />
         <Line dataKey="actual" name="Historical units" stroke={color} strokeWidth={2.5} dot={false} isAnimationActive={false} />
         <Line dataKey="projected" name="Forecast units" stroke="var(--chart-violet)" strokeWidth={2.5} strokeDasharray="6 4" dot={false} isAnimationActive={false} />
         <Tooltip contentStyle={tooltipStyle} />

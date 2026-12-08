@@ -10,6 +10,13 @@ import { number } from "./format";
 import { SelectFilter } from "./overview";
 import { post } from "./api";
 
+function modelName({ method, window, alpha, beta }: Extract<Forecast, { kind: "forecast" }>["scores"][number]) {
+  if (method === "movingAverage") return `${methodLabels[method]} (${window} months)`;
+  if (method === "exponential") return `${methodLabels[method]} (α ${alpha})`;
+  if (method === "holt") return `${methodLabels[method]} (α ${alpha}, β ${beta})`;
+  return methodLabels[method];
+}
+
 export function ForecastResult({ result, anchorEvidence = false }: { result: Forecast; anchorEvidence?: boolean }) {
   if (result.kind === "insufficient") return <div>
     <p role="status" className="notice">{result.message}</p>
@@ -23,17 +30,18 @@ export function ForecastResult({ result, anchorEvidence = false }: { result: For
   const series = result.input.sku || result.input.category || "All product categories";
   return <div className="forecast-result">
     <div className="forecast-summary">
-      <div><span>Planning quantity</span><strong>{number.format(result.planningUnits)} <small>units</small></strong><span>{series} · {result.input.horizon} month{result.input.horizon === 1 ? "" : "s"}</span></div>
-      <div><span>Selected model</span><strong className="model-name">{methodLabels[result.method]}{result.window && result.method === "movingAverage" ? " (" + result.window + " months)" : ""}</strong><span>Lowest rolling validation error</span></div>
+      <div><span>Recommended plan</span><strong>{number.format(result.recommendedUnits)} <small>units</small></strong><span>{series} · {result.input.horizon} month{result.input.horizon === 1 ? "" : "s"}</span></div>
+      <div><span>Forecast demand + safety stock</span><strong>{number.format(result.planningUnits)} <small>+ {number.format(result.safetyStock)}</small></strong><span>{Math.round(result.serviceLevel * 100)}% service level</span></div>
+      <div><span>Selected model</span><strong className="model-name">{modelName(result.scores[0])}</strong><span>Lowest rolling validation error</span></div>
     </div>
     <div className="forecast-scope">Monthly order quantities · {result.input.region ?? "All regions"} / {result.input.carrier ?? "All carriers"} / {result.input.warehouse ?? "All warehouses"}</div>
     <div id={anchorEvidence ? "proof-chart" : undefined} tabIndex={anchorEvidence ? -1 : undefined}><DemandChart forecast={result} /></div>
     <div className="forecast-tables">
-      <section id={anchorEvidence ? "proof-table" : undefined} tabIndex={anchorEvidence ? -1 : undefined}><h3>Projected demand</h3><div className="table-scroll"><table aria-label="Projected demand"><thead><tr><th scope="col">Month</th><th scope="col" className="numeric">Units</th></tr></thead>
-        <tbody>{result.values.map(({ month, units }) => <tr key={month}><th scope="row">{month}</th><td className="numeric">{number.format(units)}</td></tr>)}</tbody>
+      <section id={anchorEvidence ? "proof-table" : undefined} tabIndex={anchorEvidence ? -1 : undefined}><h3>Projected demand</h3><div className="table-scroll"><table aria-label="Projected demand"><thead><tr><th scope="col">Month</th><th scope="col" className="numeric">Units</th><th scope="col" className="numeric">80% range</th></tr></thead>
+        <tbody>{result.values.map(({ month, units, low, high }) => <tr key={month}><th scope="row">{month}</th><td className="numeric">{number.format(units)}</td><td className="numeric">{number.format(low)}–{number.format(high)}</td></tr>)}</tbody>
       </table></div></section>
-      <section><h3>Validation scores</h3><div className="table-scroll"><table aria-label="Validation scores"><thead><tr><th scope="col">Model</th><th scope="col" className="numeric">MAE (units)</th><th scope="col" className="numeric">Folds</th></tr></thead>
-        <tbody>{result.scores.map((score) => <tr key={score.method + score.window}><th scope="row">{methodLabels[score.method]}{score.method === "movingAverage" ? " (" + score.window + ")" : ""}</th><td className="numeric">{number.format(score.mae)}</td><td className="numeric">{score.folds}</td></tr>)}</tbody>
+      <section><h3>Validation scores</h3><div className="table-scroll"><table aria-label="Validation scores"><thead><tr><th scope="col">Model</th><th scope="col" className="numeric">MAE</th><th scope="col" className="numeric">RMSE</th><th scope="col" className="numeric">Folds</th></tr></thead>
+        <tbody>{result.scores.map((score) => <tr key={modelName(score)}><th scope="row">{modelName(score)}</th><td className="numeric">{number.format(score.mae)}</td><td className="numeric">{number.format(score.rmse)}</td><td className="numeric">{score.folds}</td></tr>)}</tbody>
       </table></div></section>
     </div>
     <p className="panel-footnote">{result.note} Backtests fit on earlier months and score later months only.</p>

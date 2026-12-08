@@ -294,12 +294,13 @@ export function planConfidence(question: string, plan: AgentPlan, catalog: Catal
     ...(catalog.carrier ?? carriers), ...(catalog.region ?? regions), ...(catalog.category ?? categories), ...(catalog.warehouse ?? []),
     ...[...(catalog.destination ?? []), ...(catalog.origin ?? [])].flatMap((place) => [place, cityName(place)]),
   ].map((name) => name.toLowerCase()).sort((a, b) => b.length - a.length);
+  value = value.replace(/\b[a-z]{2,10}-\d{2,8}\b/g, " ");
   for (const name of known) value = value.replace(new RegExp(`(?:^|(?<=[^a-z0-9]))${escape(name)}(?=$|[^a-z0-9])`, "g"), " ");
   const recognised = [
     /\b\d{4}-\d{2}-\d{2}\b/g, /\bq[1-4][ -]?\d{4}\b/g, new RegExp(monthPattern.source, "g"), /\b(?:19|20)\d{2}\b/g,
     /\b(?:last|past|previous) \d{1,3} (?:months?|days?)\b/g, /\b(?:top|bottom|first) \d{1,2}\b/g,
     /\b(?:at least|minimum(?: of)?|no fewer than|more than|over) \d{1,6} (?:completed )?(?:deliveries|orders|shipments)\b/g,
-    /\b[a-z]{2,10}-\d{2,8}\b/g, /\bover time\b/g,
+    /\bover time\b/g,
     ...(plan.tool === "forecast" ? [/\b\d{1,2} months?\b/g] : []),
   ];
   for (const pattern of recognised) value = value.replace(pattern, " ");
@@ -513,7 +514,12 @@ export async function runAgent(question: string, context: AgentContext): Promise
     const ms = Date.now() - began;
     steps.push({ tool: "forecast_demand", input, ms, rows: result.history.length });
     context.onEvent?.("tool_result", { tool: "forecast_demand", rows: result.history.length, ms });
-    return { kind: "forecast", result, memory, suggestions: ["Forecast total demand for the next 4 months", "Draft an operations report"], trace: trace() };
+    const prefix = sku?.split("-")[0]?.toUpperCase();
+    const fallback = result.kind === "insufficient" && prefix ? (context.catalog?.category ?? categories).find((name) => name.toUpperCase() === prefix) : undefined;
+    const suggestions = fallback
+      ? [`Forecast ${fallback} for the next ${input.horizon} months`, "Forecast total demand for the next 4 months"]
+      : ["Forecast total demand for the next 4 months", "Draft an operations report"];
+    return { kind: "forecast", result, memory, suggestions, trace: trace() };
   }
 
   if (plan.data.tool === "draftReport") {

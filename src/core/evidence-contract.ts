@@ -24,16 +24,22 @@ export const analysisResultSchema = z.strictObject({
 });
 
 const month = z.strictObject({ month: z.string().regex(/^\d{4}-\d{2}$/), units: z.number().nonnegative() });
-const method = z.enum(["naive", "movingAverage", "linear"]);
+const method = z.enum(["naive", "movingAverage", "linear", "exponential", "holt"]);
+const projected = z.strictObject({ month: z.string().regex(/^\d{4}-\d{2}$/), units: z.number().nonnegative(), low: z.number().nonnegative(), high: z.number().nonnegative() });
+const parameter = z.number().min(0).max(1).nullable();
 const forecastResultBase = { input: forecastSchema, history: z.array(month).max(36) };
 export const forecastResultSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...forecastResultBase, kind: z.literal("insufficient"), activeMonths: z.number().int().nonnegative(), message: z.string().max(500),
   }),
   z.strictObject({
-    ...forecastResultBase, kind: z.literal("forecast"), method, window: z.number().int().positive().nullable(), values: z.array(month).max(12),
-    scores: z.array(z.strictObject({ method, window: z.number().positive().nullable(), mae: z.number().nonnegative(), folds: z.number().int().positive(), comparisons: z.number().int().positive() })).max(8),
-    planningUnits: z.number().int().nonnegative(), note: z.string().max(500),
+    ...forecastResultBase, kind: z.literal("forecast"), method, window: z.number().int().positive().nullable(), values: z.array(projected).max(12),
+    scores: z.array(z.strictObject({
+      method, window: z.number().positive().nullable(), alpha: parameter, beta: parameter,
+      mae: z.number().nonnegative(), rmse: z.number().nonnegative(), folds: z.number().int().positive(), comparisons: z.number().int().positive(),
+    })).max(8),
+    planningUnits: z.number().int().nonnegative(), safetyStock: z.number().int().nonnegative(), serviceLevel: z.number().min(0).max(1),
+    recommendedUnits: z.number().int().nonnegative(), note: z.string().max(500),
   }),
 ]);
 
