@@ -10,6 +10,8 @@ const instructions = [
   "Use null for fields that need no change. For the latest complete month use the month preceding the supplied reference month.",
   "Preserve existing filters unless the person requests a change. Use changeFilters to narrow a prior query.",
   "Honor lowest or fewest with ascending ranking, and highest or most with descending ranking. Use clarify when the requested metric is missing from the catalog.",
+  "Use limit for top or bottom N, minSample for 'at least N deliveries/orders', and chart only when the person names a chart type. Use status, destination, origin and client filters only with values that appear in the question.",
+  "Never invent dates outside the question. If a constraint cannot be expressed with the schema, use clarify instead of dropping it.",
   "Use explainMetric when asked how an available metric is defined. Examples of unavailable data include net profit, actual shipping cost, promised delivery time, and on-hand inventory.",
   ...skillGuidance,
 ].join("\n");
@@ -21,7 +23,9 @@ export function plannerSettings(env: Partial<NodeJS.ProcessEnv> = process.env) {
   const preferred = env.AI_PROVIDER?.trim().toLowerCase();
   const groqKey = env.GROQ_API_KEY?.trim();
   if ((!preferred || preferred === "groq") && groqKey) {
-    return { name: "groq" as const, key: groqKey, model: env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b" };
+    const model = env.GROQ_MODEL?.trim() || "openai/gpt-oss-20b";
+    const fallback = env.GROQ_FALLBACK_MODEL?.trim() || "openai/gpt-oss-120b";
+    return { name: "groq" as const, key: groqKey, model, fallbackModel: fallback === "none" || fallback === model ? null : fallback };
   }
   const geminiKey = env.GEMINI_API_KEY?.trim();
   if ((!preferred || preferred === "gemini") && geminiKey) {
@@ -44,39 +48,59 @@ function deadline(milliseconds: number, signal?: AbortSignal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+/** Calls Groq with each model in order until one returns a plan that passes the schema. One shared deadline. */
 export function groqProvider(
   apiKey: string,
-  model: string,
+  models: string | string[],
   transport: typeof fetch = fetch,
   signal?: AbortSignal,
   metrics?: MetricDescription[],
+  onModel?: (model: string) => void,
 ): IntentProvider {
+  const candidates = typeof models === "string" ? [models] : models;
   return async (request) => {
-    const response = await transport("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: "system", content: instructions },
-          { role: "user", content: plannerInput(request, metrics) },
-        ],
-        reasoning_effort: "low",
-        include_reasoning: false,
-        max_completion_tokens: 1_000,
-        response_format: { type: "json_schema", json_schema: { name: "logistics_analysis_plan", strict: true, schema: responseSchema } },
-      }),
-      signal: deadline(10_000, signal),
-      cache: "no-store",
-    });
-    if (!response.ok) throw new Error("Groq did not accept the request.");
-    const body = await response.json() as { choices?: Array<{ finish_reason?: string; message?: { content?: unknown } }> };
-    const choice = body.choices?.[0];
-    if (choice?.finish_reason !== "stop") throw new Error("No complete model plan.");
-    const text = choice.message?.content;
-    if (typeof text !== "string" || !text.trim() || text.length > 6_000) throw new Error("No valid model plan.");
-    return JSON.parse(text) as unknown;
+    const shared = deadline(10_000, signal);
+    let failure: unknown = new Error("No Groq model configured.");
+    for (const model of candidates) {
+      try {
+        const plan = await groqOnce(apiKey, model, transport, shared, request, metrics);
+        if (!agentPlanSchema.safeParse(plan).success) throw new Error("Groq returned a plan outside the contract.");
+        onModel?.(model);
+        return plan;
+      } catch (error) {
+        if (shared.aborted) throw error;
+        failure = error;
+      }
+    }
+    throw failure;
   };
+}
+
+async function groqOnce(apiKey: string, model: string, transport: typeof fetch, signal: AbortSignal, request: Parameters<IntentProvider>[0], metrics?: MetricDescription[]) {
+  const response = await transport("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + apiKey, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: plannerInput(request, metrics) },
+      ],
+      reasoning_effort: "low",
+      include_reasoning: false,
+      max_completion_tokens: 1_000,
+      response_format: { type: "json_schema", json_schema: { name: "logistics_analysis_plan", strict: true, schema: responseSchema } },
+    }),
+    signal,
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error("Groq did not accept the request.");
+  const body = await response.json() as { choices?: Array<{ finish_reason?: string; message?: { content?: unknown } }> };
+  const choice = body.choices?.[0];
+  if (choice?.finish_reason !== "stop") throw new Error("No complete model plan.");
+  const text = choice.message?.content;
+  if (typeof text !== "string" || !text.trim() || text.length > 6_000) throw new Error("No valid model plan.");
+  return JSON.parse(text) as unknown;
 }
 
 export function openAIProvider(

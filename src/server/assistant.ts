@@ -3,16 +3,17 @@ import { evidenceLinks } from "../core/citations";
 import type { Query } from "../core/analytics";
 import { decodeMemory, encodeMemory } from "./memory";
 import { openAnalyticsMcp } from "./mcp-client";
+import { budgetedProvider, sharedPlanCache } from "./plan-cache";
 import { configuredPlanner } from "./rate";
 import { geminiProvider, groqProvider, openAIProvider } from "./provider";
 
 type Stream = { emit: (type: string, data: object) => void; signal: AbortSignal };
-const providers = { groq: groqProvider, gemini: geminiProvider, openai: openAIProvider };
 
 export async function runAssistant(
   input: { question: string; scope: Query; memory?: string },
   session: { id: string; secret: string },
   { emit, signal }: Stream,
+  reserveModelCall: () => Promise<boolean>,
 ) {
   emit("phase", { step: "planning" });
   const mcp = await openAnalyticsMcp(signal);
@@ -21,15 +22,33 @@ export async function runAssistant(
     const binding = session.id + ":" + dataset.version;
     const memory = input.memory ? decodeMemory(input.memory, binding, session.secret) : undefined;
     const planner = configuredPlanner();
-    const provider = planner && providers[planner.name](planner.key, planner.model, fetch, signal, metrics);
+    const gate = planner && budgetedProvider({
+      model: planner.model,
+      cache: sharedPlanCache,
+      version: dataset.version,
+      reserve: reserveModelCall,
+      base: (request, onModel) => {
+        if (planner.name === "groq") {
+          const models = planner.fallbackModel ? [planner.model, planner.fallbackModel] : [planner.model];
+          return groqProvider(planner.key, models, fetch, signal, metrics, onModel)(request);
+        }
+        const single = planner.name === "gemini" ? geminiProvider : openAIProvider;
+        return single(planner.key, planner.model, fetch, signal, metrics)(request);
+      },
+    });
     const result = await runAgent(input.question, {
       scope: input.scope,
       coverage: dataset.coverage,
       catalog,
       memory,
-      provider,
-      analytical: (query) => { emit("phase", { step: "query_orders" }); return mcp.query(query); },
-      forecast: (selection) => { emit("phase", { step: "forecast_demand" }); return mcp.forecast(selection); },
+      provider: gate ? gate.provider : undefined,
+      plannerMeta: gate ? gate.meta : undefined,
+      onEvent: (type, data) => {
+        emit(type, data);
+        if (type === "tool_call") emit("phase", { step: "tool" in data && data.tool === "forecast_demand" ? "forecast_demand" : "query_orders" });
+      },
+      analytical: (query) => mcp.query(query),
+      forecast: (selection) => mcp.forecast(selection),
     });
     signal.throwIfAborted();
     const text = result.kind === "analytics" ? result.answer
@@ -39,7 +58,7 @@ export async function runAssistant(
     for (const part of text.match(/.{1,64}(?:\s|$)|.{1,64}/gu) ?? []) emit("text", { text: part });
     const citations = evidenceLinks(result, dataset.version);
     const payload = "memory" in result ? { ...result, memory: encodeMemory(result.memory, binding, session.secret) } : result;
-    emit("result", { ...payload, citations });
+    emit("result", { ...payload, citations, dataset: { version: dataset.version, asOf: dataset.coverage.asOf } });
     emit("done", {});
   } finally { await mcp.close(); }
 }

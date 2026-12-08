@@ -326,3 +326,42 @@ test("new dimensions group by origin and filter by status", async () => {
     assert.equal(transit.result.rows.reduce((sum, row) => sum + (row.value ?? 0), 0), 27);
   }
 });
+
+test("confident rule plans never call the model", async () => {
+  let calls = 0;
+  const provider = async () => { calls++; return {}; };
+  for (const question of ["Show delayed orders by week for the last 3 months", "Which carrier has the highest delay rate?", "How many orders were delivered late last month?", "Forecast CRAYON for the next 4 months"]) {
+    const result = await runAgent(question, { ...context(), provider });
+    assert.notEqual(result.kind, "unavailable", question);
+    assert.equal(result.trace.planner, "rules");
+  }
+  assert.equal(calls, 0);
+});
+
+test("a model failure on an unconfident question degrades to a safe reply without computation", async () => {
+  let calls = 0;
+  const ctx = context();
+  const result = await runAgent("orders shipped to customers above 50 units", {
+    ...ctx, provider: async () => { throw new Error("429"); }, analytical: async (q) => { calls++; return ctx.analytical(q); },
+  });
+  assert.equal(result.kind, "unavailable");
+  assert.equal(calls, 0);
+  assert.equal(result.trace.steps.length, 0);
+});
+
+test("a model plan records its planner, model and tool steps in the trace", async () => {
+  const ctx = context();
+  const question = "orders excluding nothing for UPS";
+  const events: string[] = [];
+  const result = await runAgent(question, {
+    ...ctx,
+    provider: async () => ({ ...interpretLocally("How many orders for UPS?", ctx.coverage) }),
+    plannerMeta: () => ({ planner: "model", model: "openai/gpt-oss-20b" }),
+    onEvent: (type) => events.push(type),
+  });
+  assert.equal(result.kind, "analytics");
+  assert.equal(result.trace.planner, "model");
+  assert.equal(result.trace.model, "openai/gpt-oss-20b");
+  assert.equal(result.trace.steps[0].tool, "query_orders");
+  assert.deepEqual(events, ["plan", "tool_call", "tool_result"]);
+});

@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { geminiProvider, groqProvider, openAIProvider, plannerSettings } from "../src/server/provider";
+import { budgetedProvider, createPlanCache } from "../src/server/plan-cache";
+import { checkRate } from "../src/server/rate";
 import { interpretLocally } from "../src/core/agent";
 import { defaultQuery } from "../src/core/analytics";
 import type { Coverage } from "../src/core/orders";
@@ -38,9 +40,10 @@ test("a Gemini key selects Flash-Lite by default while demo mode disables extern
   assert.equal(plannerSettings({ OPENAI_API_KEY: "test-key", OPENAI_MODEL: "test-model", AI_PROVIDER: "gemini" }), undefined);
 });
 
-test("Groq defaults to GPT-OSS 120B and respects explicit provider and model selection", () => {
+test("Groq defaults to GPT-OSS 20B, escalates to 120B, and respects explicit provider and model selection", () => {
   const env = { GROQ_API_KEY: "groq-test-key", GEMINI_API_KEY: "gemini-test-key" };
-  assert.deepEqual(plannerSettings(env), { name: "groq", key: "groq-test-key", model: "openai/gpt-oss-120b" });
+  assert.deepEqual(plannerSettings(env), { name: "groq", key: "groq-test-key", model: "openai/gpt-oss-20b", fallbackModel: "openai/gpt-oss-120b" });
+  assert.equal(plannerSettings({ ...env, GROQ_FALLBACK_MODEL: "none" })?.fallbackModel, null);
   assert.equal(plannerSettings({ ...env, AI_PROVIDER: "gemini" })?.name, "gemini");
   assert.equal(plannerSettings({ ...env, AI_PROVIDER: "demo" }), undefined);
   assert.equal(plannerSettings({ AI_PROVIDER: "groq", GEMINI_API_KEY: "gemini-test-key" }), undefined);
@@ -123,4 +126,48 @@ test("Gemini accepts a response just before 60 seconds and cancels a slower requ
   t.mock.timers.tick(60_000);
   assert.equal(requestSignal?.aborted, true);
   await timedOut;
+});
+
+test("Groq escalates to the next model when the first returns an invalid plan", async () => {
+  const models: string[] = [];
+  const upstream: typeof fetch = async (_url, options) => {
+    const payload = JSON.parse(String(options?.body));
+    models.push(payload.model);
+    const content = payload.model === "openai/gpt-oss-20b" ? JSON.stringify({ tool: "analytics" }) : JSON.stringify(plan);
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+  };
+  let used = "";
+  const result = await groqProvider("groq-test-key", ["openai/gpt-oss-20b", "openai/gpt-oss-120b"], upstream, undefined, undefined, (model) => { used = model; })(request);
+  assert.deepEqual(result, plan);
+  assert.deepEqual(models, ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]);
+  assert.equal(used, "openai/gpt-oss-120b");
+});
+
+test("a cached plan is reused without another model call and the budget gate blocks new calls", async () => {
+  let calls = 0;
+  const base = async () => { calls++; return plan; };
+  const cache = createPlanCache();
+  const gate = budgetedProvider({ base, model: "openai/gpt-oss-20b", cache, version: "v1", reserve: async () => true });
+  assert.deepEqual(await gate.provider(request), plan);
+  assert.equal(gate.meta().planner, "model");
+  assert.deepEqual(await gate.provider({ ...request, question: "  which carrier has the highest delay rate " }), plan);
+  assert.equal(gate.meta().planner, "cache");
+  assert.equal(calls, 1);
+  const closed = budgetedProvider({ base, model: "openai/gpt-oss-20b", cache: createPlanCache(), version: "v1", reserve: async () => false });
+  await assert.rejects(closed.provider(request), /budget/);
+  assert.equal(calls, 1);
+});
+
+test("invalid model output is never cached", async () => {
+  const cache = createPlanCache();
+  let calls = 0;
+  const gate = budgetedProvider({ base: async () => { calls++; return { tool: "unexpected" }; }, model: "m", cache, version: "v1", reserve: async () => true });
+  await gate.provider(request);
+  await gate.provider(request);
+  assert.equal(calls, 2);
+});
+
+test("deterministic questions do not hit the request limit during a review session", async () => {
+  const req = new Request("http://localhost:3000/api/assistant", { method: "POST" });
+  for (let index = 0; index < 30; index++) await checkRate(req, "reviewer-session", "ask");
 });
