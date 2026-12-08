@@ -32,7 +32,7 @@ const cases: [string, Expectation][] = [
   // The three questions quoted in the assignment.
   ["Show delayed orders by week for the last 3 months", { analytics: { metric: "delayed", group: "week", start: "2025-10-01", end: "2025-12-31", dateField: "deliveryDate" }, value: 10 }],
   ["Which carrier has the highest delay rate?", { analytics: { metric: "delayRate", group: "carrier" }, top: "GLS" }],
-  ["How many orders were delivered late last month?", { analytics: { metric: "delayed", group: "none", start: "2025-12-01" }, value: 4 }],
+  ["How many orders were delivered late last month?", { analytics: { metric: "delayed", group: "none", start: "2025-12-01", end: "2025-12-31", dateField: "deliveryDate" }, value: 4 }],
   // KPIs and simple aggregates.
   ["total orders", { analytics: { metric: "orders", group: "none" }, value: 400 }],
   ["How many orders in 2025?", { analytics: { start: "2025-01-01", end: "2025-12-31" }, value: 400 }],
@@ -74,9 +74,9 @@ const cases: [string, Expectation][] = [
   ["daily orders in December 2025", { analytics: { group: "day", start: "2025-12-01" }, value: 24 }],
   ["delivered orders by week in Q4 2025", { analytics: { metric: "delivered", group: "week", dateField: "deliveryDate" }, value: 56 }],
   ["orders last year", { analytics: { start: "2024-01-01" }, coverage: "outside" }],
-  ["Show orders in 2027", { analytics: { start: "2027-01-01" }, coverage: "outside" }],
+  ["Show orders in 2027", { analytics: { start: "2027-01-01", end: "2027-12-31" }, coverage: "outside", answer: /no source coverage/i }],
   // Diagnostics and definitions.
-  ["delays in December 2025 vs November 2025", { analytics: { start: "2025-12-01" }, compareStart: "2025-11-01", answer: /rose from 3 to 4/ }],
+  ["delays in December 2025 vs November 2025", { analytics: { start: "2025-12-01", end: "2025-12-31" }, compareStart: "2025-11-01", answer: /rose from 3 to 4/ }],
   ["Why did late deliveries increase last month?", { analytics: { group: "carrier", start: "2025-12-01" }, compareStart: "2025-11-01" }],
   ["How is the delay rate calculated?", { analytics: { metric: "delayRate" }, answer: /divided by completed orders/ }],
   // Vietnamese.
