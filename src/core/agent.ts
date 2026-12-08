@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  chartRequests, dateFields, groupNames, metricNames, rankingDirections, daysBetween, MAX_GROUPS, monthStart, shiftDay, shiftMonth, querySchema, metricLabels, isCurrency, isPercentage, isTimeGroup,
+  chartRequests, dateFields, groupNames, metricNames, rankingDirections, daysBetween, MAX_GROUPS, monthStart, shiftDay, shiftMonth, querySchema, metricLabels, isCurrency, isPercentage, isTimeGroup, RELIABLE_SAMPLE,
   type Analysis, type Group, type Query,
 } from "./analytics";
 import { type Forecast, type ForecastInput } from "./forecast";
@@ -340,8 +340,6 @@ function previousPeriod(query: Query): Query {
 const additiveMetrics: readonly Query["metric"][] = ["orders", "delivered", "delayed", "quantity", "orderValue", "promotionOrders"];
 const countMetrics: readonly Query["metric"][] = ["orders", "delivered", "delayed", "promotionOrders"];
 const rateMetrics: readonly Query["metric"][] = ["onTimeRate", "delayRate", "averageDays"];
-/** Below this many completed orders a rate is reported with a caveat. */
-export const RELIABLE_SAMPLE = 20;
 
 function aggregateRows(analysis: Analysis) {
   const { rows, query } = analysis;

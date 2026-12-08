@@ -2,7 +2,7 @@
 
 import { ArrowDownRight, ArrowUpRight, Box, CalendarDays, CheckCheck, Clock3, PackageCheck, RotateCcw, TriangleAlert } from "lucide-react";
 import { useId } from "react";
-import type { Overview, Query } from "@/core/analytics";
+import { RELIABLE_SAMPLE, type Overview, type Query } from "@/core/analytics";
 import type { Catalog } from "@/server/warehouse";
 import { Composition, DataChart, PerformanceChart } from "./charts";
 import { displayDate, number, percent } from "./format";
@@ -85,18 +85,18 @@ export function OverviewView({ result, scope, catalog, pending, error, change, r
       </section>
       <section className="surface panel performance-panel">
         <div className="panel-heading"><div><h2>Delivery performance</h2><p>Completed deliveries per delivery month, on time vs late</p></div>
-          <span className="chart-key"><i /> On time</span><span className="chart-key chart-key--late"><i /> Late</span></div>
+          <div className="key-group"><span className="chart-key"><i /> On time</span><span className="chart-key chart-key--late"><i /> Late</span></div></div>
         <PerformanceChart rows={result.performance} />
       </section>
       <section className="surface panel carrier-panel" id="tour-evidence">
         <div className="panel-heading"><div><h2>Carrier reliability</h2><p>Ranked by the share of completed deliveries that arrived late</p></div><span className="chart-key"><ArrowDownRight size={15} /> Lower is better</span></div>
         {result.carriers.length ? <div className="table-scroll"><table aria-label="Carrier reliability">
           <thead><tr><th scope="col">Carrier</th><th scope="col" className="numeric">Completed</th><th scope="col" className="numeric">Late</th><th scope="col" className="rate-cell">Delay rate</th></tr></thead>
-          <tbody>{result.carriers.map((row) => <tr key={row.label}><th scope="row">{row.label}</th><td className="numeric">{number.format(row.denominator ?? 0)}</td><td className="numeric">{number.format(row.numerator)}</td><td>
+          <tbody>{result.carriers.map((row) => <tr key={row.label}><th scope="row">{row.label}{(row.denominator ?? 0) < RELIABLE_SAMPLE && <span className="tag" title={"Fewer than " + RELIABLE_SAMPLE + " completed deliveries"}>small sample</span>}</th><td className="numeric">{number.format(row.denominator ?? 0)}</td><td className="numeric">{number.format(row.numerator)}</td><td>
             <div className="rate"><div className="rate-track"><span style={{ width: Math.min((row.value ?? 0) * 100, 100) + "%" }} /></div><strong>{row.value === null ? "—" : percent.format(row.value)}</strong></div>
           </td></tr>)}</tbody>
         </table></div> : <p className="chart-empty">No carriers match this scope.</p>}
-        <p className="panel-footnote">Completed deliveries require a delivery date and a delivered or delayed status. Exceptions are shown separately.</p>
+        <p className="panel-footnote">Completed deliveries require a delivery date and a delivered or delayed status. Exceptions are shown separately. Rates from fewer than {RELIABLE_SAMPLE} completed deliveries are marked as small samples.</p>
       </section>
     </div>
   </>;

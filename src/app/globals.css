@@ -159,6 +159,10 @@
   .legend-list strong { color: var(--ink); font-size: 11px; }
   .carrier-panel, .performance-panel { grid-column: 1 / -1; }
   .chart-key--late i { background: var(--chart-amber); }
+  .key-group { display: flex; gap: 12px; }
+  .caveat-heading { display: flex; align-items: center; gap: 7px; margin: 18px 0 8px; }
+  .caveat-heading svg { color: var(--warning); }
+  .caveats { display: grid; gap: 7px; padding-left: 18px; color: var(--muted-strong); font-size: 12px; line-height: 1.55; }
   .table-scroll { max-width: 100%; overflow-x: auto; }
   table { width: 100%; border-spacing: 0; font-size: 12px; text-align: left; }
   thead { background: var(--canvas); color: var(--muted-strong); }

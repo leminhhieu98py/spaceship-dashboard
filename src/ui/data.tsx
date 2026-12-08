@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
-import { Database, FileCheck2, UploadCloud } from "lucide-react";
+import { Database, FileCheck2, TriangleAlert, UploadCloud } from "lucide-react";
 import type { Coverage, DataIssue, Format, Order } from "@/core/orders";
 import type { Dataset } from "@/server/warehouse";
 import { displayDate, number, statusLabels } from "./format";
@@ -45,6 +45,14 @@ export function DataView({ dataset, mode }: { dataset: Dataset; mode: "demo" | "
     <section className="surface panel">
       <div className="panel-heading"><div><h2><Database size={18} /> Active dataset</h2><p>{mode === "demo" ? "Read-only demo snapshot" : "Read-only Postgres snapshot"}</p></div></div>
       <dl className="dataset-grid"><div><dt>Snapshot</dt><dd>{dataset.name}</dd></div><div><dt>Order records</dt><dd>{number.format(dataset.count)}</dd></div><div><dt>Coverage through</dt><dd>{displayDate(dataset.coverage.asOf)}</dd></div><div><dt>Version</dt><dd className="version">{dataset.version.slice(0, 12)}</dd></div></dl>
+      <h3 className="caveat-heading"><TriangleAlert size={15} /> Data caveats behind every number</h3>
+      <ul className="caveats">
+        <li><strong>Late is a status, not an SLA.</strong> The source has no promised delivery date, so “delayed” status is the late proxy and on-time rate = delivered ÷ (delivered + delayed) with a delivery date.</li>
+        <li><strong>Relative dates follow the data.</strong> “Last month” means the latest complete month in the snapshot ({displayDate(dataset.coverage.asOf)}), not today’s calendar.</li>
+        <li><strong>Exceptions, in-transit and canceled orders</strong> are excluded from on-time rate and delivery time; canceled orders are excluded from demand.</li>
+        <li><strong>Order value is recorded, not recognised revenue.</strong> In the demo file, promotional rows store quantity × unit price without the discount applied.</li>
+        <li><strong>SKUs are sparse</strong> (most have one to three orders), so forecasts work at category level and SKU requests explain why they cannot be fitted.</li>
+      </ul>
     </section>
     <section className="surface panel section-gap">
       <div className="panel-heading"><div><h2><UploadCloud size={18} /> Validate an input file</h2><p>Preview CSV, JSON, and NDJSON using the same normalized order fields. Validation leaves the active snapshot unchanged.</p></div></div>

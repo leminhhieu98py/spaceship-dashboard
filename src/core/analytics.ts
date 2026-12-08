@@ -9,6 +9,8 @@ export const filterNames = ["carrier", "region", "category", "sku", "warehouse",
 export const chartRequests = ["auto", "bar", "line", "donut", "table"] as const;
 export const MAX_QUERY_DAYS = 1_096;
 export const MAX_GROUPS = 60;
+/** Below this many completed orders a rate is reported as a small sample. */
+export const RELIABLE_SAMPLE = 20;
 export type Metric = (typeof metricNames)[number];
 export type Group = (typeof groupNames)[number];
 export type Chart = "metric" | "line" | "column" | "hbar" | "donut" | "table";
