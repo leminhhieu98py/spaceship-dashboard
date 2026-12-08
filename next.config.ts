@@ -22,6 +22,7 @@ const securityHeaders = [
 
 const config: NextConfig = {
   poweredByHeader: false,
+  output: "standalone",
   productionBrowserSourceMaps: false,
   outputFileTracingIncludes: { "/**": ["./data/demo.csv", "./src/server/forecast-worker.mjs", "./src/core/forecast-model.mjs"] },
   async headers() {

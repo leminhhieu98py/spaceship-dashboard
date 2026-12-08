@@ -1,0 +1,33 @@
+# `docker compose up --build` runs the app on http://localhost:3000 with the embedded demo snapshot.
+# Optional: put GROQ_API_KEY and SESSION_SIGNING_SECRET in .env.local (never committed) to enable the model planner.
+# `docker compose --profile postgres up --build` also starts PostgreSQL with the warehouse migration for local SQL work.
+services:
+  app:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      DATA_MODE: demo
+      # The container listens on 0.0.0.0, so the browser origin must be declared for the CSRF origin check.
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+    env_file:
+      - path: .env.local
+        required: false
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: spaceship
+      POSTGRES_USER: spaceship_owner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-only-change-me}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+
+volumes:
+  postgres-data:
