@@ -15,6 +15,7 @@ const value = z.strictObject({
   value: z.number().nullable(),
   numerator: z.number(),
   denominator: z.number().nullable(),
+  partial: z.literal(true).optional(),
 });
 export const analysisResultSchema = z.strictObject({
   query: querySchema, coverage: z.enum(["full", "partial", "outside"]),

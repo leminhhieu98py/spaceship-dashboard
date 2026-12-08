@@ -25,7 +25,8 @@ export const filterFields: Record<Filter, keyof Order> = {
   carrier: "carrier", region: "region", category: "category", sku: "sku", warehouse: "warehouse",
   status: "status", destination: "destination", origin: "origin", client: "clientId",
 };
-export type QueryRow = { label: string; value: number | null; numerator: number; denominator: number | null };
+/** `partial` marks a time bucket that extends past the query range, so it only counts days inside the range. */
+export type QueryRow = { label: string; value: number | null; numerator: number; denominator: number | null; partial?: true };
 export type Kpis = {
   orders: number;
   delivered: number;
@@ -205,9 +206,16 @@ export function toRow(label: string, metric: Metric, total: Totals): QueryRow {
 
 export const sampleSize = (row: QueryRow) => row.denominator ?? row.numerator;
 
+function bucketExceeds(query: Query, label: string) {
+  if (query.group === "week") return label < query.start || shiftDay(label, 6) > query.end;
+  if (query.group === "month") return `${label}-01` < query.start || shiftDay(shiftMonth(`${label}-01`, 1), -1) > query.end;
+  return false;
+}
+
 export function queryCoverage(query: Query, coverage?: Coverage): CoverageStatus {
   if (!coverage) return "full";
-  const first = query.dateField === "deliveryDate" ? coverage.firstDelivery : coverage.firstOrder;
+  // A delivery cannot precede its order, so delivery-date coverage starts at the first order date.
+  const first = coverage.firstOrder || null;
   const through = query.dateField === "deliveryDate" ? coverage.asOf : coverage.orderAsOf ?? coverage.asOf;
   if (!first || query.start > through || query.end < first) return "outside";
   return query.start < first || query.end > through ? "partial" : "full";
@@ -247,7 +255,7 @@ export function finishAnalysis(query: Query, entries: [string, Totals][], covera
     return direction * ((a.value ?? 0) - (b.value ?? 0)) || a.label.localeCompare(b.label);
   });
   const cap = Math.min(!time && query.limit ? query.limit : MAX_GROUPS, MAX_GROUPS);
-  const shown = rows.slice(0, cap);
+  const shown = rows.slice(0, cap).map((row) => bucketExceeds(query, row.label) ? { ...row, partial: true as const } : row);
   return {
     query, coverage: state, rows: shown, ...resolveChart(query, shown.length),
     truncated: Math.max(priorCount, rows.length) > MAX_GROUPS, definition: metricDefinitions[query.metric],

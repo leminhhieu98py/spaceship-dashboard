@@ -365,3 +365,51 @@ test("a model plan records its planner, model and tool steps in the trace", asyn
   assert.equal(result.trace.steps[0].tool, "query_orders");
   assert.deepEqual(events, ["plan", "tool_call", "tool_result"]);
 });
+
+test("a full-year delivery-date query on a full-year dataset has full coverage", async () => {
+  const result = await runAgent("What is the on-time delivery rate?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") assert.equal(result.result.coverage, "full");
+});
+
+test("weekly buckets that extend past the range are marked partial and the answer states the total", async () => {
+  const result = await runAgent("Show delayed orders by week for the last 3 months", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.equal(result.result.rows[0].label, "2025-09-29");
+  assert.equal(result.result.rows[0].partial, true);
+  assert.equal(result.result.rows[1].partial, undefined);
+  assert.match(result.answer, /10 in total/);
+  assert.match(result.answer, /2025-10-01 to 2025-12-31/);
+  assert.match(result.answer, /partial/i);
+});
+
+test("ranking answers report ties instead of picking one label", async () => {
+  const result = await runAgent("Top 5 destinations by order volume", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") assert.match(result.answer, /Boston, MA and Leeds, UK tie for the highest total orders at 15/);
+});
+
+test("rate rankings warn about small samples and name the leader with enough data", async () => {
+  const result = await runAgent("Which carrier has the highest delay rate?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.match(result.answer, /GLS/);
+  assert.match(result.answer, /only 7 completed/);
+  assert.match(result.answer, /USPS \(23\.9%\)/);
+});
+
+test("scalar answers state the period and the date basis", async () => {
+  const result = await runAgent("How many orders were delivered late last month?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") assert.equal(result.answer, "Delivered late: 4 (2025-12-01 to 2025-12-31, by delivery date).");
+});
+
+test("time-grouped comparisons report totals only, with a caveat for small counts", async () => {
+  const result = await runAgent("Show delayed orders by week for the last 3 months compared with the previous period", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.match(result.answer, /fell from 15 to 10/);
+  assert.doesNotMatch(result.answer, /largest/);
+  assert.match(result.answer, /small counts/i);
+});

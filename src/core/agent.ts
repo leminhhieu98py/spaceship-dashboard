@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  chartRequests, dateFields, groupNames, metricNames, rankingDirections, daysBetween, MAX_GROUPS, monthStart, shiftDay, shiftMonth, querySchema, metricLabels, isCurrency, isPercentage,
+  chartRequests, dateFields, groupNames, metricNames, rankingDirections, daysBetween, MAX_GROUPS, monthStart, shiftDay, shiftMonth, querySchema, metricLabels, isCurrency, isPercentage, isTimeGroup,
   type Analysis, type Group, type Query,
 } from "./analytics";
 import { type Forecast, type ForecastInput } from "./forecast";
@@ -335,22 +335,43 @@ function previousPeriod(query: Query): Query {
   return { ...query, start, end };
 }
 
+const additiveMetrics: readonly Query["metric"][] = ["orders", "delivered", "delayed", "quantity", "orderValue", "promotionOrders"];
+const countMetrics: readonly Query["metric"][] = ["orders", "delivered", "delayed", "promotionOrders"];
+const rateMetrics: readonly Query["metric"][] = ["onTimeRate", "delayRate", "averageDays"];
+/** Below this many completed orders a rate is reported with a caveat. */
+export const RELIABLE_SAMPLE = 20;
+
+function aggregateRows(analysis: Analysis) {
+  const { rows, query } = analysis;
+  if (additiveMetrics.includes(query.metric)) return rows.reduce((sum, row) => sum + (row.value ?? 0), 0);
+  const denominator = rows.reduce((sum, row) => sum + (row.denominator ?? 0), 0);
+  return denominator ? rows.reduce((sum, row) => sum + row.numerator, 0) / denominator : null;
+}
+
+const joinNames = (names: string[]) => names.length < 2 ? names.join("") : names.slice(0, -1).join(", ") + " and " + names.at(-1);
+const metricName = (metric: Query["metric"]) => metric === "delayed" ? "Late deliveries" : metricLabels[metric];
+
 function describeChange(current: Analysis, previous: Analysis) {
   if (current.coverage !== "full" || previous.coverage !== "full" || current.truncated || previous.truncated) return explain(current);
-  if (current.query.metric !== "delayed") return explain(current);
-  const total = (analysis: Analysis) => analysis.rows.reduce((sum, row) => sum + row.numerator, 0);
-  const oldCount = total(previous);
-  const nowCount = total(current);
-  if (nowCount === oldCount) return "Late deliveries were unchanged at " + nowCount + ".";
-  const previousCounts = new Map(previous.rows.map(({ label, numerator }) => [label, numerator]));
-  const currentCounts = new Map(current.rows.map(({ label, numerator }) => [label, numerator]));
-  const direction = nowCount > oldCount ? 1 : -1;
-  const contribution = Array.from(new Set([...currentCounts.keys(), ...previousCounts.keys()]), (label) => ({
-    label, change: (currentCounts.get(label) ?? 0) - (previousCounts.get(label) ?? 0),
+  const { metric, group } = current.query;
+  const before = aggregateRows(previous);
+  const now = aggregateRows(current);
+  if (before === null || now === null) return explain(current);
+  const caveat = countMetrics.includes(metric) && Math.max(before, now) < RELIABLE_SAMPLE
+    ? " These are small counts, so treat the change as noise rather than a trend." : "";
+  if (now === before) return `${metricName(metric)} were unchanged at ${formatValue(now, metric)}.${caveat}`;
+  const direction = now > before ? 1 : -1;
+  const headline = `${metricName(metric)} ${direction === 1 ? "rose" : "fell"} from ${formatValue(before, metric)} to ${formatValue(now, metric)}.`;
+  // Contributions only make sense for categories present in both periods; time buckets never overlap.
+  if (group === "none" || isTimeGroup(group) || !additiveMetrics.includes(metric)) return headline + caveat;
+  const previousValues = new Map(previous.rows.map(({ label, value }) => [label, value ?? 0]));
+  const currentValues = new Map(current.rows.map(({ label, value }) => [label, value ?? 0]));
+  const contribution = Array.from(new Set([...currentValues.keys(), ...previousValues.keys()]), (label) => ({
+    label, change: (currentValues.get(label) ?? 0) - (previousValues.get(label) ?? 0),
   })).sort((a, b) => direction * (b.change - a.change) || a.label.localeCompare(b.label))[0];
-  const headline = "Late deliveries " + (direction === 1 ? "rose" : "fell") + " from " + oldCount + " to " + nowCount + ".";
-  if (!contribution || current.query.group === "none") return headline;
-  return headline + " The largest observed " + (direction === 1 ? "increase" : "decrease") + " was " + contribution.label + " (" + (contribution.change > 0 ? "+" : "") + contribution.change + ").";
+  if (!contribution || contribution.change * direction <= 0) return headline + caveat;
+  return headline + " The largest observed " + (direction === 1 ? "increase" : "decrease") + " was " + contribution.label
+    + " (" + (contribution.change > 0 ? "+" : "") + formatValue(contribution.change, metric) + ")." + caveat;
 }
 
 function refineScope(context: AgentContext, plan: AgentPlan): Query | undefined {
@@ -388,11 +409,28 @@ export function explain(result: Analysis): string {
   if (coverage === "outside") return "There is no source coverage for the requested dates.";
   if (!rows.length) return "No orders match these filters.";
   if (rows.every(({ value }) => value === null)) return "The selected scope has no qualifying records for this metric.";
-  if (query.group === "none") return `${metricLabels[query.metric]}: ${formatValue(rows[0].value, query.metric)}.`;
-  if (["day", "week", "month"].includes(query.group)) return `${metricLabels[query.metric]} grouped by ${query.group} across ${rows.length} periods.${truncated ? ` Showing the first ${MAX_GROUPS}.` : ""}`;
+  const label = metricLabels[query.metric];
+  const scope = `${query.start} to ${query.end}, by ${query.dateField === "deliveryDate" ? "delivery" : "order"} date`;
+  if (query.group === "none") return `${label}: ${formatValue(rows[0].value, query.metric)} (${scope}).`;
+  if (isTimeGroup(query.group)) {
+    const values = rows.map(({ value }) => value).filter((value): value is number => value !== null);
+    const summary = additiveMetrics.includes(query.metric)
+      ? `${formatValue(aggregateRows(result), query.metric)} in total`
+      : `from ${formatValue(Math.min(...values), query.metric)} to ${formatValue(Math.max(...values), query.metric)}`;
+    const partial = rows.some((row) => row.partial) ? ` Partial ${query.group}s at the edges only count days inside the range.` : "";
+    return `${label} by ${query.group} (${scope}): ${summary} across ${rows.length} ${query.group}s.${partial}${truncated ? ` Showing the first ${MAX_GROUPS}.` : ""}`;
+  }
+  const word = query.ranking === "asc" ? "lowest" : "highest";
   const top = rows[0];
+  const ties = rows.filter((row) => row.value === top.value);
   const denominator = top.denominator !== null && ["onTimeRate", "delayRate"].includes(query.metric) ? ` (${top.numerator} of ${top.denominator} completed orders)` : "";
-  return `${top.label} has the ${query.ranking === "asc" ? "lowest" : "highest"} ${metricLabels[query.metric].toLowerCase()} at ${formatValue(top.value, query.metric)}${denominator}.`;
+  const lead = ties.length > 1
+    ? `${joinNames(ties.map((row) => row.label))} tie for the ${word} ${label.toLowerCase()} at ${formatValue(top.value, query.metric)}.`
+    : `${top.label} has the ${word} ${label.toLowerCase()} at ${formatValue(top.value, query.metric)}${denominator}.`;
+  if (!rateMetrics.includes(query.metric) || query.minSample || top.denominator === null || top.denominator >= RELIABLE_SAMPLE) return lead;
+  const reliable = rows.find((row) => (row.denominator ?? 0) >= RELIABLE_SAMPLE);
+  return lead + ` Small sample: only ${top.denominator} completed orders.`
+    + (reliable ? ` Among ${query.group === "sku" ? "SKUs" : query.group + "s"} with at least ${RELIABLE_SAMPLE} completed orders, the ${word} is ${reliable.label} (${formatValue(reliable.value, query.metric)}).` : "");
 }
 
 const unsupportedFields = /\b(net profit|gross profit|profit margin|shipping costs?|cost of goods|recognized revenue|refund amounts?|on.hand stock|stock on hand|inbound purchase orders|promised delivery date|loi nhuan|chi phi van chuyen)\b/;
