@@ -1,0 +1,247 @@
+import { z } from "zod";
+import { calendarDate, type Coverage, type Order } from "./orders";
+
+export const metricNames = ["orders", "delivered", "delayed", "onTimeRate", "delayRate", "averageDays", "quantity", "orderValue", "averageOrderValue", "promotionOrders", "promotionShare"] as const;
+export const groupNames = ["none", "day", "week", "month", "carrier", "destination", "status", "category", "warehouse", "region", "sku"] as const;
+export const dateFields = ["orderDate", "deliveryDate"] as const;
+export const rankingDirections = ["desc", "asc"] as const;
+export const filterNames = ["carrier", "region", "category", "sku", "warehouse"] as const;
+export const MAX_QUERY_DAYS = 1_096;
+export const MAX_GROUPS = 60;
+export type Metric = (typeof metricNames)[number];
+export type Group = (typeof groupNames)[number];
+export type Chart = "metric" | "line" | "bar" | "donut";
+export type Filter = (typeof filterNames)[number];
+export type QueryRow = { label: string; value: number | null; numerator: number; denominator: number | null };
+export type Kpis = {
+  orders: number;
+  delivered: number;
+  delayed: number;
+  completed: number;
+  onTimeRate: number | null;
+  averageDays: number | null;
+  exceptions: number;
+};
+
+const filter = z.string().trim().min(1).max(120).nullable().default(null);
+export const querySchema = z.object({
+  start: calendarDate,
+  end: calendarDate,
+  dateField: z.enum(dateFields).default("orderDate"),
+  metric: z.enum(metricNames).default("orders"),
+  group: z.enum(groupNames).default("none"),
+  ranking: z.enum(rankingDirections).default("desc"),
+  carrier: filter, region: filter, category: filter, sku: filter, warehouse: filter,
+}).strict().refine(({ start, end }) => start <= end && daysBetween(start, end) < MAX_QUERY_DAYS, {
+  message: "Use an ordered date range of up to three years.",
+});
+export type Query = z.output<typeof querySchema>;
+export type CoverageStatus = "full" | "partial" | "outside";
+
+export const metricLabels: Record<Metric, string> = {
+  orders: "Total orders", delivered: "Delivered on time", delayed: "Delivered late",
+  onTimeRate: "On-time delivery rate", delayRate: "Delay rate", averageDays: "Average delivery time",
+  quantity: "Units ordered",
+  orderValue: "Recorded order value",
+  averageOrderValue: "Average recorded order value",
+  promotionOrders: "Promotional orders",
+  promotionShare: "Promotion share",
+};
+export const metricDefinitions: Record<Metric, string> = {
+  orders: "Distinct orders from the normalized dataset in the selected scope.",
+  delivered: "Completed orders marked delivered with a delivery date. The source status is used as the on-time proxy.",
+  delayed: "Completed orders marked delayed with a delivery date. The source contains no promised date.",
+  onTimeRate: "Orders marked delivered divided by completed orders marked delivered or delayed, with a delivery date.",
+  delayRate: "Orders marked delayed divided by completed orders marked delivered or delayed, with a delivery date.",
+  averageDays: "Average calendar days from order to delivery across completed orders, including late deliveries.",
+  quantity: "Units ordered in the scope, excluding canceled orders.",
+  orderValue: "Sum of recorded order values in USD for non-canceled orders with a known value. Recognized revenue and profit are separate measures.",
+  averageOrderValue: "Recorded order value divided by the number of non-canceled orders with a known USD value.",
+  promotionOrders: "Non-canceled orders explicitly marked promotional. Unknown flags are excluded.",
+  promotionShare: "Promotional orders divided by non-canceled orders with a known promotion flag.",
+};
+
+export const currencyMetrics = ["orderValue", "averageOrderValue"] as const;
+export const percentageMetrics = ["onTimeRate", "delayRate", "promotionShare"] as const;
+export const isCurrency = (metric: Metric) => currencyMetrics.some((name) => name === metric);
+export const isPercentage = (metric: Metric) => percentageMetrics.some((name) => name === metric);
+
+export const DAY_MS = 86_400_000;
+export const daysBetween = (start: string, end: string) => Math.round((Date.parse(end) - Date.parse(start)) / DAY_MS);
+export const shiftDay = (value: string, days: number) => new Date(Date.parse(value) + days * DAY_MS).toISOString().slice(0, 10);
+export const monthStart = (value: string) => `${value.slice(0, 7)}-01`;
+export function shiftMonth(value: string, months: number) {
+  const date = new Date(monthStart(value));
+  date.setUTCMonth(date.getUTCMonth() + months);
+  return date.toISOString().slice(0, 10);
+}
+export function weekStart(value: string) {
+  return shiftDay(value, -((new Date(value).getUTCDay() + 6) % 7));
+}
+
+export function defaultQuery(coverage: Coverage): Query {
+  const end = coverage.orderAsOf ?? coverage.asOf;
+  const cap = shiftMonth(end, -35);
+  return querySchema.parse({ start: coverage.firstOrder > cap ? coverage.firstOrder : cap, end });
+}
+
+export function chooseChart(group: Group, metric: Metric): Chart {
+  if (group === "none") return "metric";
+  if (group === "status" && metric === "orders") return "donut";
+  if (["day", "week", "month"].includes(group) && !["delayed", "delivered", "quantity", "promotionOrders"].includes(metric)) return "line";
+  return "bar";
+}
+
+export function labelFor(order: Order, query: Query, date: string) {
+  if (query.group === "none") return "Total";
+  if (query.group === "month") return date.slice(0, 7);
+  if (query.group === "week") return weekStart(date);
+  if (query.group === "day") return date;
+  return order[query.group];
+}
+
+export function matches(order: Order, query: Query) {
+  const date = order[query.dateField];
+  return date && date >= query.start && date <= query.end
+    && filterNames.every((name) => !query[name] || query[name].toLowerCase() === order[name].toLowerCase());
+}
+
+export type Totals = {
+  orders: number;
+  delivered: number;
+  delayed: number;
+  duration: number;
+  exceptions: number;
+  quantity: number;
+  orderValueCents: number;
+  valuedOrders: number;
+  promotionOrders: number;
+  promotionKnown: number;
+};
+export const emptyTotals = (): Totals => ({
+  orders: 0, delivered: 0, delayed: 0, duration: 0, exceptions: 0, quantity: 0,
+  orderValueCents: 0, valuedOrders: 0, promotionOrders: 0, promotionKnown: 0,
+});
+export function accumulate(total: Totals, order: Order) {
+  total.orders++;
+  if (order.status !== "canceled") {
+    total.quantity += order.quantity;
+    if (order.orderValueUsd !== null) {
+      total.valuedOrders++;
+      total.orderValueCents += Math.round(order.orderValueUsd * 100);
+    }
+    if (order.isPromotion !== null) {
+      total.promotionKnown++;
+      if (order.isPromotion) total.promotionOrders++;
+    }
+  }
+  if (order.status === "exception") total.exceptions++;
+  if (order.deliveryDate && (order.status === "delivered" || order.status === "delayed")) {
+    if (order.status === "delivered") total.delivered++;
+    else total.delayed++;
+    total.duration += daysBetween(order.orderDate, order.deliveryDate);
+  }
+}
+
+export function toKpis(total: Totals): Kpis {
+  const completed = total.delivered + total.delayed;
+  return {
+    orders: total.orders,
+    delivered: total.delivered,
+    delayed: total.delayed,
+    completed,
+    onTimeRate: completed ? total.delivered / completed : null,
+    averageDays: completed ? total.duration / completed : null,
+    exceptions: total.exceptions,
+  };
+}
+
+export function toRow(label: string, metric: Metric, total: Totals): QueryRow {
+  const completed = total.delivered + total.delayed;
+  if (metric === "orderValue" || metric === "averageOrderValue") {
+    const usd = total.orderValueCents / 100;
+    const value = total.valuedOrders ? (metric === "orderValue" ? usd : usd / total.valuedOrders) : null;
+    return { label, value, numerator: usd, denominator: total.valuedOrders };
+  }
+  if (metric === "promotionOrders" || metric === "promotionShare") {
+    const value = total.promotionKnown ? (metric === "promotionOrders" ? total.promotionOrders : total.promotionOrders / total.promotionKnown) : null;
+    return { label, value, numerator: total.promotionOrders, denominator: total.promotionKnown };
+  }
+  const ratio = metric === "onTimeRate" || metric === "delayRate" || metric === "averageDays";
+  const numerator = metric === "onTimeRate" ? total.delivered : metric === "delayRate" ? total.delayed : metric === "averageDays" ? total.duration : total[metric];
+  return { label, value: ratio ? (completed ? numerator / completed : null) : numerator, numerator, denominator: ratio ? completed : null };
+}
+
+export function queryCoverage(query: Query, coverage?: Coverage): CoverageStatus {
+  if (!coverage) return "full";
+  const first = query.dateField === "deliveryDate" ? coverage.firstDelivery : coverage.firstOrder;
+  const through = query.dateField === "deliveryDate" ? coverage.asOf : coverage.orderAsOf ?? coverage.asOf;
+  if (!first || query.start > through || query.end < first) return "outside";
+  return query.start < first || query.end > through ? "partial" : "full";
+}
+
+export function seriesLabels(query: Query): string[] | undefined {
+  if (query.group === "day" && daysBetween(query.start, query.end) <= MAX_GROUPS - 1) {
+    return Array.from({ length: daysBetween(query.start, query.end) + 1 }, (_, i) => shiftDay(query.start, i));
+  }
+  if (query.group === "week" && daysBetween(weekStart(query.start), weekStart(query.end)) <= (MAX_GROUPS - 1) * 7) {
+    const first = weekStart(query.start);
+    return Array.from({ length: Math.floor(daysBetween(first, query.end) / 7) + 1 }, (_, i) => shiftDay(first, i * 7));
+  }
+  if (query.group === "month") {
+    const labels: string[] = [];
+    for (let date = monthStart(query.start); date <= query.end; date = shiftMonth(date, 1)) labels.push(date.slice(0, 7));
+    return labels;
+  }
+}
+
+export function finishAnalysis(query: Query, entries: [string, Totals][], coverage?: Coverage, priorCount = entries.length) {
+  const state = queryCoverage(query, coverage);
+  const groups = new Map(entries);
+  const labels = seriesLabels(query);
+  if (state === "full" && labels) {
+    for (const label of labels) if (!groups.has(label)) groups.set(label, emptyTotals());
+  }
+  if (state !== "outside" && query.group === "none" && !groups.size) groups.set("Total", emptyTotals());
+  const rows = state === "outside" ? [] : Array.from(groups, ([label, group]) => toRow(label, query.metric, group));
+  if (["day", "week", "month"].includes(query.group)) rows.sort((a, b) => a.label.localeCompare(b.label));
+  else rows.sort((a, b) => {
+    if (a.value === null && b.value !== null) return 1;
+    if (b.value === null && a.value !== null) return -1;
+    const direction = query.ranking === "asc" ? 1 : -1;
+    return direction * ((a.value ?? 0) - (b.value ?? 0)) || a.label.localeCompare(b.label);
+  });
+  return {
+    query, coverage: state, rows: rows.slice(0, MAX_GROUPS), chart: chooseChart(query.group, query.metric),
+    truncated: Math.max(priorCount, rows.length) > MAX_GROUPS, definition: metricDefinitions[query.metric],
+  };
+}
+export type Analysis = ReturnType<typeof finishAnalysis>;
+
+export function analyze(orders: readonly Order[], query: Query, coverage?: Coverage): Analysis {
+  const groups = new Map<string, Totals>();
+  if (queryCoverage(query, coverage) !== "outside") {
+    for (const order of orders) {
+      if (!matches(order, query)) continue;
+      const label = labelFor(order, query, order[query.dateField]!);
+      const group = groups.get(label) ?? emptyTotals();
+      accumulate(group, order);
+      groups.set(label, group);
+    }
+  }
+  return finishAnalysis(query, [...groups], coverage);
+}
+
+export function overview(orders: readonly Order[], query: Query, coverage?: Coverage) {
+  const total = emptyTotals();
+  for (const order of orders) if (matches(order, query)) accumulate(total, order);
+  return {
+    kpis: toKpis(total),
+    volume: analyze(orders, { ...query, metric: "orders", group: "month" }, coverage).rows,
+    carriers: analyze(orders, { ...query, metric: "delayRate", group: "carrier" }, coverage).rows,
+    breakdown: analyze(orders, { ...query, metric: "orders", group: "status" }, coverage).rows,
+    scope: query,
+    coverage: queryCoverage(query, coverage),
+  };
+}
+export type Overview = ReturnType<typeof overview>;

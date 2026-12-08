@@ -1,0 +1,225 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { parseOrders } from "../src/core/orders";
+import { defaultQuery, analyze } from "../src/core/analytics";
+import { runAgent, interpretLocally } from "../src/core/agent";
+import { fitForecast, forecastMonths } from "../src/core/forecast";
+import { decodeMemory, encodeMemory } from "../src/server/memory";
+
+const dataset = () => {
+  const data = parseOrders(readFileSync(new URL("../data/demo.csv", import.meta.url), "utf8"), "csv");
+  return { ...data, coverage: { ...data.coverage, orderAsOf: "2025-12-31" } };
+};
+const context = () => {
+  const { orders, coverage } = dataset();
+  return { scope: defaultQuery(coverage), coverage, analytical: async (plan: Parameters<typeof analyze>[1]) => analyze(orders, plan, coverage), forecast: async (input: Parameters<typeof fitForecast>[1]) => fitForecast(orders, input, coverage) };
+};
+
+test("late last month uses the most recent complete demo month and delivery dates", async () => {
+  const result = await runAgent("How many orders were delivered late last month?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.equal(result.result.rows[0].value, 4);
+  assert.equal(result.result.query.dateField, "deliveryDate");
+  assert.equal(result.result.query.start, "2025-12-01");
+});
+
+test("an AI plan cannot change the reference month or date basis requested for late deliveries", async () => {
+  const question = "How many orders were delivered late last month?";
+  const ctx = context();
+  const expectedPlan = interpretLocally(question, ctx.coverage);
+  for (const deviation of [
+    { dateField: "orderDate" },
+    { start: "2025-11-01", end: "2025-11-30" },
+  ]) {
+    const result = await runAgent(question, { ...ctx, provider: async () => ({ ...expectedPlan, ...deviation }) });
+    assert.equal(result.kind, "analytics");
+    if (result.kind !== "analytics") return;
+    assert.equal(result.result.query.dateField, "deliveryDate");
+    assert.equal(result.result.query.start, "2025-12-01");
+    assert.equal(result.result.query.end, "2025-12-31");
+    assert.equal(result.result.rows[0].value, 4);
+  }
+});
+
+test("an explicit request to use order dates takes precedence over the delivery metric default", async () => {
+  const ctx = context();
+  const question = "How many orders were delivered late last month by order date?";
+  const provider = async () => ({ ...interpretLocally(question, ctx.coverage), dateField: "deliveryDate" });
+  const result = await runAgent(question, { ...ctx, provider });
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.equal(result.result.query.dateField, "orderDate");
+  assert.equal(result.result.rows[0].value, 3);
+});
+
+test("a follow-up narrows a previous structured query to UPS without losing grouping", async () => {
+  const initial = await runAgent("Show delayed orders by week in the last 3 months", context());
+  assert.equal(initial.kind, "analytics");
+  if (initial.kind !== "analytics") return;
+  const next = await runAgent("Only UPS", { ...context(), memory: initial.memory });
+  assert.equal(next.kind, "analytics");
+  if (next.kind !== "analytics") return;
+  assert.equal(next.result.query.carrier, "UPS");
+  assert.equal(next.result.query.group, "week");
+  assert.equal(next.result.query.start, "2025-10-01");
+});
+
+test("a fresh order intent resets the date field and both late-delivery phrasings use delivery date", async () => {
+  const first = await runAgent("How many orders were delayed last month?", context());
+  assert.equal(first.kind, "analytics");
+  if (first.kind !== "analytics") return;
+  assert.equal(first.result.query.dateField, "deliveryDate");
+  assert.equal(first.result.rows[0].value, 4);
+  const fresh = await runAgent("Show total orders for last month", { ...context(), memory: first.memory });
+  assert.equal(fresh.kind, "analytics");
+  if (fresh.kind !== "analytics") return;
+  assert.equal(fresh.result.query.dateField, "orderDate");
+  assert.equal(fresh.result.rows[0].value, 24);
+});
+
+test("an order coverage watermark excludes an incomplete month despite later delivery events", () => {
+  const scoped = { firstOrder: "2025-01-01", lastOrder: "2025-09-12", firstDelivery: "2025-01-03", lastDelivery: "2025-09-30", asOf: "2025-09-30" };
+  assert.equal(forecastMonths(scoped).through, "2025-08-31");
+  assert.equal(forecastMonths({ ...scoped, orderAsOf: "2025-09-30" }).through, "2025-09-30");
+});
+
+test("unknown model tools and extra permission fields cannot reach computation", async () => {
+  for (const unsupported of [{ tool: "unexpected_tool" }, { ...interpretLocally("total orders", context().coverage), workspaceId: "other" }]) {
+    let calls = 0;
+    const result = await runAgent("total orders", {
+      ...context(),
+      provider: async () => unsupported,
+      analytical: async (input) => { calls++; return context().analytical(input); },
+    });
+    assert.equal(result.kind, "unavailable");
+    assert.equal(calls, 0);
+  }
+});
+
+test("an unrecognized direct action stays outside the tool catalog", async () => {
+  const result = await runAgent("Send a shipment report to my carrier", context());
+  assert.equal(result.kind, "clarify");
+});
+
+test("commercial metrics are computed and unavailable profit is not inferred by a provider", async () => {
+  const total = await runAgent("What was the total order value?", context());
+  assert.equal(total.kind, "analytics");
+  if (total.kind !== "analytics") return;
+  assert.equal(total.result.rows[0].value, 13657.85);
+  let interpreted = false;
+  const missing = await runAgent("What is our net profit after shipping costs?", {
+    ...context(), provider: async () => { interpreted = true; return {}; },
+  });
+  assert.equal(interpreted, false);
+  assert.equal(missing.kind, "clarify");
+  if (missing.kind === "clarify") assert.match(missing.message, /does not include/);
+});
+
+test("the deterministic mode recognizes Vietnamese late-delivery questions", async () => {
+  const result = await runAgent("Có bao nhiêu đơn giao trễ tháng trước?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") assert.equal(result.result.rows[0].value, 4);
+});
+
+test("requesting the lowest delay rate ranks actual completed carriers in ascending order", async () => {
+  const result = await runAgent("Which carrier has the lowest delay rate?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.equal(result.result.rows[0].label, "DPD");
+  assert.match(result.answer, /lowest delay rate/);
+});
+
+test("question date parsing respects explicit quarters and named calendar months", async () => {
+  const quarter = await runAgent("How many orders in Q4 2025?", context());
+  assert.equal(quarter.kind, "analytics");
+  if (quarter.kind === "analytics") assert.equal(quarter.result.rows[0].value, 74);
+  const month = await runAgent("How many orders were delivered late in December 2025?", context());
+  assert.equal(month.kind, "analytics");
+  if (month.kind === "analytics") {
+    assert.equal(month.result.query.start, "2025-12-01");
+    assert.equal(month.result.rows[0].value, 4);
+  }
+});
+
+test("definition questions cite the same metric and its explicit denominator", async () => {
+  const result = await runAgent("How is the on-time delivery rate calculated?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind === "analytics") {
+    assert.match(result.answer, /divided by completed orders/);
+    assert.equal(result.result.query.metric, "onTimeRate");
+  }
+});
+
+test("report drafting uses scoped, computed evidence", async () => {
+  const result = await runAgent("Draft an operations report", context());
+  assert.equal(result.kind, "report");
+  if (result.kind !== "report") return;
+  assert.match(result.body, /Orders: 400/);
+  assert.match(result.body, /2025-01-01/);
+});
+
+test("report evidence uses a separate date basis for orders and late deliveries", async () => {
+  const ctx = context();
+  const result = await runAgent("Draft an operations report for December 2025", ctx);
+  assert.equal(result.kind, "report");
+  if (result.kind !== "report") return;
+  assert.match(result.body, /Orders: 24.*order date/);
+  assert.match(result.body, /Late deliveries: 4.*delivery date/);
+  assert.equal(result.evidence.find(({ query }) => query.metric === "delayed")?.query.dateField, "deliveryDate");
+});
+
+test("diagnosing late delivery change compares calendar months and attributes contribution", async () => {
+  const result = await runAgent("Why did late deliveries increase?", context());
+  assert.equal(result.kind, "analytics");
+  if (result.kind !== "analytics") return;
+  assert.equal(result.result.query.start, "2025-12-01");
+  assert.equal(result.result.query.group, "carrier");
+  assert.equal(result.result.query.dateField, "deliveryDate");
+  assert.equal(result.comparison?.query.start, "2025-11-01");
+  assert.equal(result.comparison?.query.end, "2025-11-30");
+  assert.match(result.answer, /rose from 3 to 4/);
+});
+
+test("memory validates purpose, expiry, content and owning session", () => {
+  const ctx = context();
+  const secret = "an-independent-32-byte-test-key!";
+  const data = { query: ctx.scope };
+  const token = encodeMemory(data, "session-one", secret, 1_000);
+  assert.deepEqual(decodeMemory(token, "session-one", secret, 1_010), data);
+  assert.equal(decodeMemory(token, "session-two", secret, 1_010), undefined);
+  assert.equal(decodeMemory(token + "a", "session-one", secret, 1_010), undefined);
+  assert.equal(decodeMemory(token, "session-one", secret, 86_401_001), undefined);
+});
+
+test("forecast declines sparse SKU and fits a category with visible validation", () => {
+  const { orders, coverage } = dataset();
+  const sparse = fitForecast(orders, { horizon: 4, sku: "CRAYON-0008", category: null }, coverage);
+  assert.equal(sparse.kind, "insufficient");
+  const forecast = fitForecast(orders, { horizon: 4, sku: null, category: "CRAYON" }, coverage);
+  assert.equal(forecast.kind, "forecast");
+  if (forecast.kind !== "forecast") return;
+  assert.equal(forecast.history.length, 12);
+  assert.deepEqual(forecast.values.map(({ month }) => month), ["2026-01", "2026-02", "2026-03", "2026-04"]);
+  assert.ok(forecast.scores.length >= 3);
+  assert.ok(forecast.scores.every((x) => x.folds >= 3 && x.mae >= 0));
+  assert.equal(forecast.planningUnits, Math.ceil(forecast.values.reduce((sum, x) => sum + x.units, 0)));
+});
+
+test("model search picks a linear trend for a clean trend without looking into held-out months", () => {
+  const { coverage, orders } = dataset();
+  const template = orders[0];
+  const synthetic = Array.from({ length: 12 }, (_, index) => ({
+    ...template,
+    orderId: String(index),
+    orderDate: `2025-${String(index + 1).padStart(2, "0")}-01`,
+    quantity: 10 + index * 2,
+    status: "delivered" as const,
+  }));
+  const forecast = fitForecast(synthetic, { horizon: 2, sku: null, category: null }, coverage);
+  assert.equal(forecast.kind, "forecast");
+  if (forecast.kind !== "forecast") return;
+  assert.equal(forecast.method, "linear");
+  assert.deepEqual(forecast.values.map(({ units }) => units), [34, 36]);
+});

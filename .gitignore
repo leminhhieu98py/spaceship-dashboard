@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+coverage/
+playwright-report/
+test-results/
+.vercel/
+.superpowers/
+.env*
+!.env.example
+!.env.production.example
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store
