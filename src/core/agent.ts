@@ -127,8 +127,9 @@ const dimensionWord = "carriers?|couriers?|destinations?|origins?|regions?|marke
 
 function detectDimension(value: string): AgentPlan["group"] {
   const explicit = value.match(new RegExp(`\\b(?:by|per|each|which|across|for each|for every|top \\d{1,2}|bottom \\d{1,2}|first \\d{1,2})\\s+(?:the\\s+)?(?:product\\s+)?(${dimensionWord})\\b`));
+  const superlative = value.match(new RegExp(`\\b(?:fastest|slowest|quickest|busiest|highest|lowest|largest|smallest|most|least)\\s+(${dimensionWord})\\b`));
   const bare = value.match(/\b(carriers|destinations|origins|regions|warehouses|categories|skus|clients|customers)\b/);
-  const noun = explicit?.[1] ?? bare?.[1];
+  const noun = explicit?.[1] ?? superlative?.[1] ?? bare?.[1];
   return noun ? dimensionNouns.find(([pattern]) => pattern.test(noun))?.[1] ?? null : null;
 }
 
